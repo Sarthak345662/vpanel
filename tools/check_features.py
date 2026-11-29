@@ -1091,6 +1091,17 @@ check("node probes KVM and falls back too",
       and "fallback_from, vps_type = 'kvm', 'nonkvm'" in node_src
       and "_kvm_error_text(str(create_error))" in node_src)
 
+# --- Section 22: SSH details use the machine IP, not the panel domain ---------
+check("SSH host resolves a hostname to its IP",
+      "def _resolve_host_ip" in app_src and "_SSH_HOST_IP_CACHE" in app_src
+      and "getaddrinfo(host, None, _socket.AF_INET" in app_src)
+check("node SSH host prefers the configured public IPv4",
+      'configured = str(settings["public_ipv4"] or "").strip()' in app_src
+      and "return _resolve_host_ip(host) or host" in app_src)
+check("saved VPS rows are rewritten to IP addresses",
+      "Could not rewrite SSH hosts to IP addresses" in app_src
+      and "UPDATE vps SET ssh_host=? WHERE id=?" in app_src)
+
 print()
 if failures:
     print("FAILURES:", len(failures))

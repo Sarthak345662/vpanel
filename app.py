@@ -469,6 +469,38 @@ def lxc_set_root_password(name, password, timeout=180):
     fallback_code, fallback_output = lxc_attach(name, fallback, timeout=60)
     return fallback_code == 0, fallback_output or output
 
+_SSH_HOST_IP_CACHE = {}
+
+
+def _is_ipv4(value):
+    return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", str(value or "").strip()))
+
+
+def _resolve_host_ip(host):
+    """IPv4 for a hostname, so SSH details never show a panel domain.
+
+    A panel domain is often proxied (Cloudflare and friends) or load balanced,
+    and those only forward HTTP ports - ``ssh root@panel.example -p 22xxx``
+    can never connect through them. The machine's own IP can.
+    """
+    host = str(host or "").strip().strip("[]")
+    if not host:
+        return ""
+    if _is_ipv4(host):
+        return host
+    now = time.time()
+    cached = _SSH_HOST_IP_CACHE.get(host)
+    if cached and now - cached[0] < 300:
+        return cached[1]
+    try:
+        infos = _socket.getaddrinfo(host, None, _socket.AF_INET, _socket.SOCK_STREAM)
+        ip = infos[0][4][0] if infos else ""
+    except Exception:
+        ip = ""
+    _SSH_HOST_IP_CACHE[host] = (now, ip)
+    return ip
+
+
 def _panel_public_host():
     """Host clients should use to reach this node; never a loopback address."""
     candidates = []
@@ -636,7 +668,25 @@ def lxc_enable_ssh(name, timeout=120):
     return code == 0
 
 def _node_ssh_host(node):
-    """Public address a client should use for a node's forwarded SSH ports."""
+    """Public IP a client should use for a node's forwarded SSH ports.
+
+    The IP is used instead of the node's panel domain: SSH on a forwarded port
+    bypasses any HTTP proxy in front of that domain, so a client has to reach
+    the machine itself. Admin -> Settings -> Public IPv4 overrides the lookup.
+    """
+    try:
+        is_local = node is None or bool(node["is_local"])
+    except Exception:
+        is_local = True
+    if is_local:
+        try:
+            settings = get_settings()
+            if settings is not None and "public_ipv4" in settings.keys():
+                configured = str(settings["public_ipv4"] or "").strip()
+                if _is_ipv4(configured):
+                    return configured
+        except Exception:
+            pass
     if node is not None:
         try:
             raw = str(node["node_url"] or "").strip()
@@ -647,8 +697,9 @@ def _node_ssh_host(node):
             parsed = urlparse(raw if "://" in raw else "http://" + raw)
             host = (parsed.hostname or "").strip()
             if host and host not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
-                return host
-    return _panel_public_host()
+                return _resolve_host_ip(host) or host
+    fallback = _panel_public_host()
+    return _resolve_host_ip(fallback) or fallback
 
 def _open_ssh_firewall_port(port):
     """Let Termius reach a forwarded port on hosts that run ufw."""
@@ -714,7 +765,7 @@ def _provision_ssh_access(vps_id, repair=False):
         if code not in (200, 201, 202) or not isinstance(result, dict) or result.get("error"):
             message = (result or {}).get("error") if isinstance(result, dict) else ""
             raise RuntimeError(message or f"The node could not expose SSH (HTTP {code})")
-        host = str(result.get("ssh_host") or host or "").strip()
+        host = _resolve_host_ip(str(result.get("ssh_host") or "").strip()) or host
         port = int(result.get("ssh_port") or 0)
         password = str(result.get("password") or password)
     elif kind == "nonkvm":
@@ -5500,7 +5551,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                 <div class="form-group">
                                     <label>Public IPv4 Address</label>
                                     <input type="text" name="public_ipv4" class="form-control" value="{{ settings['public_ipv4'] if 'public_ipv4' in settings.keys() else '' }}" placeholder="e.g. 1.2.3.4">
-                                    <p class="text-dim" style="font-size:11px;margin-top:4px;">Required when using IPv4 method. Your server's public IP.</p>
+                                    <p class="text-dim" style="font-size:11px;margin-top:4px;">Your server's public IP. Used for IPv4 port forwarding and as the SSH host/IP shown on VPS cards (set it when the panel runs behind a domain or proxy).</p>
                                 </div>
                                 <div class="form-group">
                                     <label>Max Ports Per User</label>
@@ -10891,6 +10942,24 @@ def migrate_nodes():
                 )
     except Exception:
         app.logger.exception("Could not rewrite loopback SSH commands")
+    # SSH details must point at the machine's IP: a proxied panel domain does
+    # not forward the VPS port, so "ssh root@panel.example -p 22xxx" never
+    # connects. Old records created before this fix are rewritten once.
+    try:
+        for _row in conn.execute(
+                "SELECT id, ssh_host, ssh_command FROM vps "
+                "WHERE COALESCE(ssh_host,'') != ''").fetchall():
+            _old_host = str(_row["ssh_host"] or "").strip()
+            _new_host = _resolve_host_ip(_old_host)
+            if not _new_host or _new_host == _old_host:
+                continue
+            conn.execute("UPDATE vps SET ssh_host=? WHERE id=?", (_new_host, _row["id"]))
+            _command = str(_row["ssh_command"] or "")
+            if _command.startswith("ssh ") and _old_host in _command:
+                conn.execute("UPDATE vps SET ssh_command=? WHERE id=?",
+                             (_command.replace(_old_host, _new_host), _row["id"]))
+    except Exception:
+        app.logger.exception("Could not rewrite SSH hosts to IP addresses")
     try:
         local = conn.execute("SELECT id FROM nodes WHERE is_local = 1 ORDER BY id LIMIT 1").fetchone()
         if local:
