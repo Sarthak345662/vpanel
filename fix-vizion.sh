@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-shot fix for "SSHX link failed" (no IP/DNS in LXC VPS, Non-KVM SSH timeout).
-# Usage: put this file, app.py and omega-nonkvm.sh in the SAME folder, then:
-#   sudo bash fix-omega.sh
+# Usage: put this file, app.py and vizion-nonkvm.sh in the SAME folder, then:
+#   sudo bash fix-vizion.sh
 set -u
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo bash $0"; exit 1; }
 
@@ -13,7 +13,7 @@ say() { echo -e "\n\033[1;36m==> $*\033[0m"; }
 say "Installing patched panel files"
 [[ -d $DIR ]] || { echo "$DIR not found - is the panel installed?"; exit 1; }
 STAMP=$(date +%s)
-for pair in "app.py:$DIR/app.py" "omega-nonkvm.sh:$DIR/scripts/omega-nonkvm.sh"; do
+for pair in "app.py:$DIR/app.py" "vizion-nonkvm.sh:$DIR/scripts/vizion-nonkvm.sh"; do
   f="${pair%%:*}"; dst="${pair#*:}"
   src="$HERE/$f"; [[ -f $src ]] || src="$HERE/scripts/$f"
   if [[ -f $src ]]; then
@@ -23,8 +23,8 @@ for pair in "app.py:$DIR/app.py" "omega-nonkvm.sh:$DIR/scripts/omega-nonkvm.sh";
     echo "WARNING: $src missing, skipped"
   fi
 done
-chmod +x "$DIR/scripts/omega-nonkvm.sh" 2>/dev/null || true
-chown omega-panel:omega-panel "$DIR/app.py" "$DIR/scripts/omega-nonkvm.sh" 2>/dev/null || true
+chmod +x "$DIR/scripts/vizion-nonkvm.sh" 2>/dev/null || true
+chown omega-panel:omega-panel "$DIR/app.py" "$DIR/scripts/vizion-nonkvm.sh" 2>/dev/null || true
 
 # ---------------------------------------------------------------- 2. bridges
 say "Fixing Incus/LXD bridge (DHCP + NAT)"

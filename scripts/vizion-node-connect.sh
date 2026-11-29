@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Vizion Panel - register this host as a node of a panel (command based connect).
 #
-#   sudo bash scripts/omega-node-connect.sh \
+#   sudo bash scripts/vizion-node-connect.sh \
 #       --panel http://PANEL_IP:5000 \
 #       --key   ENROLLMENT_KEY \
 #       --name  node-2 \
@@ -9,7 +9,7 @@
 #
 # The enrollment key is generated on the panel and shown in
 # Admin -> Node Install / Uninstall. The node token is read from
-# /etc/omega-panel/node-token (created by scripts/omega-node-install.sh).
+# /etc/omega-panel/node-token (created by scripts/vizion-node-install.sh).
 set -Eeuo pipefail
 
 PANEL=""
@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
         --insecure) INSECURE=1; shift ;;
         --help|-h)
             cat <<EOF
-Usage: bash scripts/omega-node-connect.sh --panel URL --key KEY [options]
+Usage: bash scripts/vizion-node-connect.sh --panel URL --key KEY [options]
 
   --panel URL         panel base URL, e.g. http://1.2.3.4:5000
   --key KEY           enrollment key from Admin -> Node Install / Uninstall
@@ -50,7 +50,7 @@ done
 
 [[ -n "$PANEL" ]] || die "--panel is required"
 [[ -n "$KEY" ]] || die "--key is required (Admin -> Node Install / Uninstall)"
-[[ -r "$TOKEN_FILE" ]] || die "Missing node token ${TOKEN_FILE}. Run scripts/omega-node-install.sh first."
+[[ -r "$TOKEN_FILE" ]] || die "Missing node token ${TOKEN_FILE}. Run scripts/vizion-node-install.sh first."
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 

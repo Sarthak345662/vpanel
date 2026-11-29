@@ -2,10 +2,10 @@
 # VIZION PANEL - one command menu
 #
 # No clone needed:
-#   curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/omega.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/vizion.sh | sudo bash
 #
 # Or from a checkout:
-#   sudo bash omega.sh
+#   sudo bash vizion.sh
 #
 # Credit: sartahk34 · SKa
 set -Eeuo pipefail
@@ -40,7 +40,7 @@ if [[ ! -f "$ROOT_DIR/setup.sh" ]]; then
         exit 1
     fi
     [[ -f "$BOOT_DIR/setup.sh" ]] || { echo "Downloaded archive is missing setup.sh" >&2; exit 1; }
-    exec bash "$BOOT_DIR/omega.sh" "$@"
+    exec bash "$BOOT_DIR/vizion.sh" "$@"
 fi
 
 INSTALL_DIR="${OMEGA_INSTALL_DIR:-/opt/omega-panel}"
@@ -157,7 +157,7 @@ print_state_line() {
 }
 
 need_root() {
-    [[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash omega.sh $*"
+    [[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash vizion.sh $*"
 }
 
 need_systemd() {
@@ -292,9 +292,9 @@ for d in "$ROOT"/*/; do
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi
   echo "starting Non-KVM VPS $n"
   if id omega-panel >/dev/null 2>&1; then
-    runuser -u omega-panel -- bash "$APP/scripts/omega-nonkvm.sh" start --name "$n" || true
+    runuser -u omega-panel -- bash "$APP/scripts/vizion-nonkvm.sh" start --name "$n" || true
   else
-    bash "$APP/scripts/omega-nonkvm.sh" start --name "$n" || true
+    bash "$APP/scripts/vizion-nonkvm.sh" start --name "$n" || true
   fi
 done
 exit 0
@@ -369,7 +369,7 @@ ensure_nonkvm_deps() {
     return 0
 }
 
-# A good omega-nonkvm.sh has the fixssh action and NOT the old YAML-breaking
+# A good vizion-nonkvm.sh has the fixssh action and NOT the old YAML-breaking
 # "\{0,1\}" escape that made cloud-init reject the whole config.
 nonkvm_script_ok() {
     [[ -s "$1" ]] && grep -q 'fixssh' "$1" && ! grep -qF '{0,1}' "$1" && bash -n "$1" 2>/dev/null
@@ -377,30 +377,30 @@ nonkvm_script_ok() {
 
 heal_nonkvm_script() {
     [[ "$(id -u)" -eq 0 ]] || return 0
-    local dst="$INSTALL_DIR/scripts/omega-nonkvm.sh" src tmp
+    local dst="$INSTALL_DIR/scripts/vizion-nonkvm.sh" src tmp
     [[ -d "$INSTALL_DIR/scripts" ]] || return 0
     if nonkvm_script_ok "$dst"; then return 0; fi
-    warn "omega-nonkvm.sh is outdated/broken - replacing it"
-    for src in "$ROOT_DIR/scripts/omega-nonkvm.sh" "$ROOT_DIR/omega-nonkvm.sh"; do
+    warn "vizion-nonkvm.sh is outdated/broken - replacing it"
+    for src in "$ROOT_DIR/scripts/vizion-nonkvm.sh" "$ROOT_DIR/vizion-nonkvm.sh"; do
         if [[ "$src" != "$dst" ]] && nonkvm_script_ok "$src"; then
             install -m 0755 "$src" "$dst"
             id omega-panel >/dev/null 2>&1 && chown omega-panel:omega-panel "$dst" 2>/dev/null || true
-            ok "omega-nonkvm.sh repaired"
+            ok "vizion-nonkvm.sh repaired"
             return 0
         fi
     done
     if command -v curl >/dev/null 2>&1; then
         tmp="$(mktemp)"
-        if curl -fsSL "${RAW_BASE}/scripts/omega-nonkvm.sh" -o "$tmp" && nonkvm_script_ok "$tmp"; then
+        if curl -fsSL "${RAW_BASE}/scripts/vizion-nonkvm.sh" -o "$tmp" && nonkvm_script_ok "$tmp"; then
             install -m 0755 "$tmp" "$dst"
             id omega-panel >/dev/null 2>&1 && chown omega-panel:omega-panel "$dst" 2>/dev/null || true
-            ok "omega-nonkvm.sh repaired (downloaded)"
+            ok "vizion-nonkvm.sh repaired (downloaded)"
             rm -f "$tmp"
             return 0
         fi
         rm -f "$tmp"
     fi
-    warn "could not repair omega-nonkvm.sh automatically; copy scripts/omega-nonkvm.sh to $dst"
+    warn "could not repair vizion-nonkvm.sh automatically; copy scripts/vizion-nonkvm.sh to $dst"
     return 0
 }
 
@@ -408,7 +408,7 @@ heal_nonkvm_script() {
 # are rebuilt + rebooted once (fixssh); stopped ones rebuild on their next start.
 repair_nonkvm_vms() {
     [[ "$(id -u)" -eq 0 ]] || return 0
-    local root="${OMEGA_NONKVM_DIR:-/var/lib/omega-panel/nonkvm}" script="$INSTALL_DIR/scripts/omega-nonkvm.sh" d n pid
+    local root="${OMEGA_NONKVM_DIR:-/var/lib/omega-panel/nonkvm}" script="$INSTALL_DIR/scripts/vizion-nonkvm.sh" d n pid
     [[ -d "$root" && -f "$script" ]] || return 0
     command -v cloud-localds >/dev/null 2>&1 || return 0
     nonkvm_script_ok "$script" || return 0
@@ -474,7 +474,7 @@ install_panel() {
     echo "  Panel URL : http://$(hostname -I 2>/dev/null | awk '{print $1}'):${PANEL_PORT}"
     echo "  Login     : admin / admin   (change it after first login)"
     echo "  Password  : /var/lib/omega-panel/first_admin_credentials.txt"
-    echo "  Status    : sudo bash omega.sh --status"
+    echo "  Status    : sudo bash vizion.sh --status"
     echo "  Bot owner : Admin -> Settings -> Integrations -> Bot owner Discord ID"
 }
 
@@ -485,9 +485,9 @@ uninstall_panel() {
     read -rp "Also delete the database and panel code in ${INSTALL_DIR}? type 'yes' to delete: " purge || true
     if [[ "${purge:-}" == "yes" ]]; then
         warn "Full purge selected: code, database and config will be deleted."
-        bash "$ROOT_DIR/scripts/omega-panel-uninstall.sh" --purge
+        bash "$ROOT_DIR/scripts/vizion-panel-uninstall.sh" --purge
     else
-        bash "$ROOT_DIR/scripts/omega-panel-uninstall.sh"
+        bash "$ROOT_DIR/scripts/vizion-panel-uninstall.sh"
     fi
 }
 
@@ -548,21 +548,21 @@ install_node_type() {
     else
         draw_steps "Installing Incus + QEMU" "Initialising Incus storage/network" "Installing the node agent" "Waiting for the agent health endpoint"
     fi
-    run_animated "Node stack (${type})" bash "$ROOT_DIR/scripts/omega-node-install.sh" "--type=${type}" \
+    run_animated "Node stack (${type})" bash "$ROOT_DIR/scripts/vizion-node-install.sh" "--type=${type}" \
         || die "Node install failed. See $LOG_FILE"
     echo
     omega_post_setup
     ok "Node stack ready: ${type}"
     echo "  Agent health : http://127.0.0.1:${NODE_PORT}/api/health"
     echo "  Now connect it to the panel: menu 6 -> 4, or:"
-    echo "  sudo bash omega.sh --node-connect --panel http://PANEL_IP:${PANEL_PORT} --key KEY --name NAME --url http://THIS_IP:${NODE_PORT} --type ${type}"
+    echo "  sudo bash vizion.sh --node-connect --panel http://PANEL_IP:${PANEL_PORT} --key KEY --name NAME --url http://THIS_IP:${NODE_PORT} --type ${type}"
 }
 
 node_status() {
     echo
     echo "Node status"
     echo "------------------"
-    bash "$ROOT_DIR/scripts/omega-node-install.sh" --check || true
+    bash "$ROOT_DIR/scripts/vizion-node-install.sh" --check || true
     echo
     if command -v incus >/dev/null 2>&1; then
         echo "  incus      : $(incus --version 2>/dev/null || echo present)"
@@ -669,14 +669,14 @@ PY
 
     if [[ "$(id -u)" -eq 0 ]]; then
         run_animated "Installing the ${node_type} node agent (bind ${node_bind})" \
-            bash "$ROOT_DIR/scripts/omega-node-install.sh" "--bind=${node_bind}" "--type=${node_type}" \
+            bash "$ROOT_DIR/scripts/vizion-node-install.sh" "--bind=${node_bind}" "--type=${node_type}" \
             || warn "Agent install reported a problem; continuing with the connect step."
     else
-        warn "Not root: skipping agent install. Run 'sudo bash scripts/omega-node-install.sh --bind=${node_bind} --type=${node_type}' first."
+        warn "Not root: skipping agent install. Run 'sudo bash scripts/vizion-node-install.sh --bind=${node_bind} --type=${node_type}' first."
     fi
 
     spin_start "Registering ${node_name} with ${panel}"
-    if bash "$ROOT_DIR/scripts/omega-node-connect.sh" \
+    if bash "$ROOT_DIR/scripts/vizion-node-connect.sh" \
         --panel "$panel" --key "$enroll_key" --name "$node_name" --url "$node_url" >>"$LOG_FILE" 2>&1; then
         spin_stop
         ok "Node '${node_name}' connected to ${panel} (${node_type})"
@@ -789,7 +789,7 @@ PY
 # ---------------------------------------------------------------------------
 port_forward() {
     clear_screen
-    bash "$ROOT_DIR/scripts/omega-portforward.sh" --interactive
+    bash "$ROOT_DIR/scripts/vizion-portforward.sh" --interactive
 }
 
 panel_status() {
@@ -902,13 +902,13 @@ fix_panel() {
     else
         warn "venv missing - run Update (it rebuilds everything)."
     fi
-    chmod +x "$INSTALL_DIR"/scripts/*.sh "$INSTALL_DIR/omega.sh" 2>/dev/null || true
+    chmod +x "$INSTALL_DIR"/scripts/*.sh "$INSTALL_DIR/vizion.sh" 2>/dev/null || true
     if id omega-panel >/dev/null 2>&1; then chown -R omega-panel:omega-panel "$INSTALL_DIR" /var/lib/omega-panel 2>/dev/null || true; fi
     restart_services
     sleep 2
     doctor_panel quiet || true
     echo
-    echo "  If an error still shows, run:  sudo bash ${INSTALL_DIR}/omega.sh --update"
+    echo "  If an error still shows, run:  sudo bash ${INSTALL_DIR}/vizion.sh --update"
 }
 
 doctor_panel() {
@@ -993,9 +993,9 @@ main_menu() {
             echo
             warn "No interactive terminal (stdin is not a TTY)."
             echo "  Use a flag instead of the menu:"
-            echo "    sudo bash omega.sh --install"
-            echo "    sudo bash omega.sh --node-install --type=lxc|kvm|incus"
-            echo "    sudo bash omega.sh --help"
+            echo "    sudo bash vizion.sh --install"
+            echo "    sudo bash vizion.sh --node-install --type=lxc|kvm|incus"
+            echo "    sudo bash vizion.sh --help"
             exit 0
         fi
         case "${choice:-}" in
@@ -1058,7 +1058,7 @@ case "${1:-}" in
         clear_screen
         print_logo
         cat <<EOF
-Usage: sudo bash omega.sh [option]
+Usage: sudo bash vizion.sh [option]
 
   (no option)        interactive menu
   --install          install the panel (runs setup.sh)
@@ -1083,8 +1083,8 @@ Node types (each installs a different stack):
   incus  Incus containers + QEMU virtual machines
 
 One line (no clone):
-  curl -fsSL ${RAW_BASE}/omega.sh | sudo bash
-  curl -fsSL ${RAW_BASE}/omega.sh | sudo bash -s -- --install
+  curl -fsSL ${RAW_BASE}/vizion.sh | sudo bash
+  curl -fsSL ${RAW_BASE}/vizion.sh | sudo bash -s -- --install
 
 Default login after install: admin / admin
 Credit: sartahk34 · SKa

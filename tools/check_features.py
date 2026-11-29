@@ -447,7 +447,7 @@ check("guest networking repair is time boxed",
 check("non-kvm wait notices a console that stopped growing",
       "boot stalled" in wait_src and "console_size" in wait_src, "")
 nonkvm_script = io.open(os.path.join(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))), "scripts", "omega-nonkvm.sh"),
+    os.path.abspath(__file__))), "scripts", "vizion-nonkvm.sh"),
     encoding="utf-8").read()
 check("tcg boot uses one vCPU and an entropy device",
       "-device virtio-rng-pci" in nonkvm_script
@@ -487,12 +487,12 @@ check("connect command is one line that installs and connects",
       connect_cmd.count("\n") == 0 and "--node-connect" in connect_cmd
       and "http://panel.example:5000" in connect_cmd
       and "--type auto" in connect_cmd, connect_cmd[:120])
-omega = io.open(os.path.join(root, "omega.sh"), encoding="utf-8").read()
-check("omega.sh forwards --type to the connect step",
+omega = io.open(os.path.join(root, "vizion.sh"), encoding="utf-8").read()
+check("vizion.sh forwards --type to the connect step",
       'NODE_CONNECT_ARGS+=("--type"' in omega, "")
-check("omega.sh resolves an auto stack on the node", "resolve_node_type" in omega
+check("vizion.sh resolves an auto stack on the node", "resolve_node_type" in omega
       and 'auto|"")' in omega, "")
-installer = io.open(os.path.join(root, "scripts", "omega-node-install.sh"),
+installer = io.open(os.path.join(root, "scripts", "vizion-node-install.sh"),
                     encoding="utf-8").read()
 check("agent key is synced with the panel node token",
       'cp -f /etc/omega-panel/node-token "${INSTALL_DIR}/.node_api_key"' in installer, "")
@@ -506,17 +506,17 @@ import subprocess
 dispatch = os.path.join(tmp, "dispatch")
 shutil.rmtree(dispatch, ignore_errors=True)
 os.makedirs(os.path.join(dispatch, "scripts"))
-shutil.copy(os.path.join(root, "omega.sh"), dispatch)
+shutil.copy(os.path.join(root, "vizion.sh"), dispatch)
 open(os.path.join(dispatch, "setup.sh"), "w").close()
 stub_log = os.path.join(dispatch, "out.txt")
-for name, body in (("omega-node-install.sh", "INSTALL_ARGS: $*\n"),
-                   ("omega-node-connect.sh", "CONNECT_ARGS: $*\n")):
+for name, body in (("vizion-node-install.sh", "INSTALL_ARGS: $*\n"),
+                   ("vizion-node-connect.sh", "CONNECT_ARGS: $*\n")):
     path = os.path.join(dispatch, "scripts", name)
     with open(path, "w") as handle:
         handle.write('#!/usr/bin/env bash\necho "%s" >> %s\nexit 0\n' % (body, stub_log))
     os.chmod(path, 0o755)
 ran = subprocess.run(
-    ["bash", "omega.sh", "--node-connect", "--panel", "http://panel.example:5000",
+    ["bash", "vizion.sh", "--node-connect", "--panel", "http://panel.example:5000",
      "--key", "K1", "--name", "n1", "--url", "http://203.0.113.9:5001",
      "--type", "auto"],
     cwd=dispatch, capture_output=True, text=True, timeout=90,
@@ -932,7 +932,7 @@ app_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(_
 node_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "node.py"),
                    encoding="utf-8").read()
 nonkvm_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                  "scripts", "omega-nonkvm.sh"), encoding="utf-8").read()
+                                  "scripts", "vizion-nonkvm.sh"), encoding="utf-8").read()
 check("remote creates wait for slow image downloads", "timeout=2400" in app_source, "")
 check("node agent waits for slow Non-KVM boots", "timeout=2400" in node_source, "")
 check("lxc creates wait for slow image pulls", "timeout=1800" in app_source, "")
@@ -1003,6 +1003,71 @@ api_data = api.get_json() or {}
 check("job API returns credentials to the dialog",
       api.status_code == 200 and (api_data.get("credentials") or {}).get("ssh_port") == "22011",
       str(api_data)[:200])
+
+# --- Section 20: password SSH on Non-KVM guests, vizion file names ----------
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read(*parts):
+    with open(os.path.join(REPO_ROOT, *parts), encoding="utf-8") as handle:
+        return handle.read()
+
+
+nonkvm_helper = _read("scripts", "vizion-nonkvm.sh")
+nonkvm_seed = nonkvm_helper[nonkvm_helper.index("write_seed()"):nonkvm_helper.index("do_create()")]
+check("non-kvm seed disables cloud-init's password-auth opt-out",
+      "50-cloud-init.conf" in nonkvm_seed and "60-cloudimg-settings.conf" in nonkvm_seed)
+check("non-kvm seed keeps a password-login sshd drop-in",
+      "99-vizion-ssh.conf" in nonkvm_seed and "PasswordAuthentication yes" in nonkvm_seed
+      and "PermitRootLogin yes" in nonkvm_seed)
+check("non-kvm seed enables ssh on boot",
+      "systemctl enable --now ssh" in nonkvm_seed)
+check("non-kvm helper can repair SSH on an existing VPS",
+      "fix-ssh) do_fixssh" in nonkvm_helper and "OMEGA_SSH_REPAIRED=1" in nonkvm_helper)
+check("repair bumps the cloud-init instance-id so it runs again",
+      'instance-id: iid-${NAME}-$(date +%s)' in nonkvm_helper
+      and 'cloud-localds "${STATE_DIR}/seed.iso"' in nonkvm_helper)
+
+vps_types_src = _read("core", "vps_types.py")
+check("vps_types exposes a non-KVM SSH repair call",
+      "def nonkvm_repair_ssh" in vps_types_src and '"fix-ssh"' in vps_types_src)
+
+app_src = _read("app.py")
+check("SSH setup can request a guest-side repair",
+      "def _provision_ssh_access(vps_id, repair=False)" in app_src
+      and '_provision_ssh_access(vps_id, repair=True)' in app_src)
+check("SSH setup asks the remote node to repair too",
+      '"repair": bool(repair)' in app_src)
+check("new VPS opens its SSH port in the firewall",
+      "_open_ssh_firewall_port(ssh_port)\n            _store_vps_ssh" in app_src)
+
+node_src = _read("node.py")
+check("node opens the forwarded port after a non-KVM create",
+      "_open_firewall_port(info.get('OMEGA_SSH_PORT', ''))" in node_src)
+check("node repairs non-KVM password SSH on demand",
+      "nonkvm_action(container_id, 'fix-ssh', timeout=420)" in node_src)
+
+check("installer still works from the renamed vizion.sh",
+      "${RAW_BASE}/vizion.sh" in _read("install.sh"))
+for old, new in (("omega.sh", "vizion.sh"), ("scripts/omega-nonkvm.sh", "scripts/vizion-nonkvm.sh"),
+                 ("scripts/omega-node-install.sh", "scripts/vizion-node-install.sh"),
+                 ("static/css/omega.css", "static/css/vizion.css"),
+                 ("static/js/omega.js", "static/js/vizion.js")):
+    check(f"{new} exists", os.path.isfile(os.path.join(REPO_ROOT, new)))
+    stale = []
+    for base, dirs, names in os.walk(REPO_ROOT):
+        dirs[:] = [d for d in dirs if d not in {".git", "artifacts", "legacy_v3", "__pycache__", ".venv", "node_modules"}]
+        for name in names:
+            if not name.endswith((".py", ".sh", ".html", ".md", ".service", ".timer", ".css", ".js", ".json")):
+                continue
+            path = os.path.join(base, name)
+            try:
+                text = open(path, encoding="utf-8").read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if old in text and os.path.relpath(path, REPO_ROOT) != "tools/check_features.py":
+                stale.append(os.path.relpath(path, REPO_ROOT))
+    check(f"nothing still points at {old}", not stale, str(stale[:4]))
 
 print()
 if failures:

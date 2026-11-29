@@ -7,4 +7,4 @@ Type=oneshot
 User=omega-panel
 Group=omega-panel
 WorkingDirectory=/opt/omega-panel
-ExecStart=/opt/omega-panel/scripts/omega-image-refresh.sh
+ExecStart=/opt/omega-panel/scripts/vizion-image-refresh.sh

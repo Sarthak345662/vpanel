@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Vizion Panel - uninstall the node agent from this host.
 #
-#   sudo bash scripts/omega-node-uninstall.sh            # stop + disable + remove unit
-#   sudo bash scripts/omega-node-uninstall.sh --purge    # also delete the node token
+#   sudo bash scripts/vizion-node-uninstall.sh            # stop + disable + remove unit
+#   sudo bash scripts/vizion-node-uninstall.sh --purge    # also delete the node token
 #
 # The shared panel code in /opt/omega-panel is never deleted: the panel may run
 # from the same directory. Only agent-specific runtime files are removed.
@@ -18,7 +18,7 @@ for arg in "$@"; do
       cat <<EOF
 Vizion node agent uninstaller
 
-Usage: sudo bash scripts/omega-node-uninstall.sh [--purge]
+Usage: sudo bash scripts/vizion-node-uninstall.sh [--purge]
 
   --purge   also remove /etc/omega-panel/node-token
 EOF
@@ -27,7 +27,7 @@ EOF
 done
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-[[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash scripts/omega-node-uninstall.sh"
+[[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash scripts/vizion-node-uninstall.sh"
 
 if systemctl list-unit-files | grep -q "^${UNIT}"; then
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true

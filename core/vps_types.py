@@ -3,7 +3,7 @@
 * ``lxc``    – system container (Incus/LXD), nesting is ``security.nesting``.
 * ``kvm``    – hardware accelerated virtual machine (Incus ``--vm``, needs /dev/kvm).
 * ``nonkvm`` – software emulated QEMU (TCG) virtual machine for hosts without
-  hardware virtualisation. Managed by ``scripts/omega-nonkvm.sh``.
+  hardware virtualisation. Managed by ``scripts/vizion-nonkvm.sh``.
 
 Everything is name based, so the panel's existing start/stop/destroy helpers keep
 working for containers and Incus VMs. Nesting is applied for all three types.
@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-NONKVM_SCRIPT = BASE_DIR / "scripts" / "omega-nonkvm.sh"
+NONKVM_SCRIPT = BASE_DIR / "scripts" / "vizion-nonkvm.sh"
 
 TYPES: dict[str, dict] = {
     "lxc": {
@@ -350,6 +350,17 @@ def ensure_image(image_ref: str, timeout: int = 1800) -> tuple[bool, str]:
             continue
         break
     return False, error_summary(output) or output[-800:]
+
+
+def nonkvm_repair_ssh(name: str) -> tuple[bool, str]:
+    """Re-run cloud-init on an existing Non-KVM VPS so password SSH works.
+
+    Guests created before the sshd drop-in existed answered with
+    "Permission denied (publickey)" because the Ubuntu cloud image disables
+    password authentication. This rewrites the seed and boots once more.
+    """
+    code, output = _run_nonkvm(["fix-ssh", "--name", name], timeout=420)
+    return code == 0, error_summary(output) or output[-800:]
 
 
 def status(name: str, vps_type: str = DEFAULT_TYPE) -> dict:

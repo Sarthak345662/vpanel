@@ -121,7 +121,7 @@ if [[ "$APP_DIR" != "$INSTALL_DIR" ]]; then cp -a "$APP_DIR"/. "$INSTALL_DIR"/; 
 # and a leftover virtualenv from another host is never reused here.
 find "$INSTALL_DIR" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 if [[ "$APP_DIR" != "$INSTALL_DIR" ]]; then rm -rf "$INSTALL_DIR/.venv" 2>/dev/null || true; fi
-chmod +x "$INSTALL_DIR"/scripts/*.sh "$INSTALL_DIR/omega.sh" 2>/dev/null || true
+chmod +x "$INSTALL_DIR"/scripts/*.sh "$INSTALL_DIR/vizion.sh" 2>/dev/null || true
 
 # Service account + directories.
 id "$SERVICE_USER" >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/omega-panel --shell /usr/sbin/nologin "$SERVICE_USER"
@@ -242,11 +242,14 @@ chown root:$SERVICE_USER /etc/omega-panel/omega.env
 chmod 0640 /etc/omega-panel/omega.env
 
 # Install services and reload systemd.
-install -m 0644 "$INSTALL_DIR/systemd/omega-panel.service" /etc/systemd/system/omega-panel.service
-install -m 0644 "$INSTALL_DIR/systemd/omega-node.service" /etc/systemd/system/omega-node.service
-install -m 0644 "$INSTALL_DIR/systemd/omega-jobs.service" /etc/systemd/system/omega-jobs.service
+# The unit files are named vizion-* in the repo, but they are still installed
+# under the original unit names: renaming a live unit would leave the old one
+# enabled next to the new one and break `systemctl restart omega-panel`.
+install -m 0644 "$INSTALL_DIR/systemd/vizion-panel.service" /etc/systemd/system/omega-panel.service
+install -m 0644 "$INSTALL_DIR/systemd/vizion-node.service" /etc/systemd/system/omega-node.service
+install -m 0644 "$INSTALL_DIR/systemd/vizion-jobs.service" /etc/systemd/system/omega-jobs.service
 # Discord bot + background workers. The unit is written inline so a missing
-# systemd/omega-bot.service file in the checkout can never abort the install.
+# systemd/vizion-bot.service file in the checkout can never abort the install.
 if [[ -f "$INSTALL_DIR/bot_runner.py" ]]; then
 cat > /etc/systemd/system/omega-bot.service <<UNIT
 [Unit]
@@ -277,10 +280,10 @@ chmod 0644 /etc/systemd/system/omega-bot.service
 else
   echo "[Vizion] WARNING: bot_runner.py is missing, Discord bot service skipped. Push bot_runner.py to the repo and run --update." >&2
 fi
-install -m 0644 "$INSTALL_DIR/systemd/omega-watchdog.service" /etc/systemd/system/omega-watchdog.service
-install -m 0644 "$INSTALL_DIR/systemd/omega-watchdog.timer" /etc/systemd/system/omega-watchdog.timer
-install -m 0644 "$INSTALL_DIR/systemd/omega-image-refresh.service" /etc/systemd/system/omega-image-refresh.service
-install -m 0644 "$INSTALL_DIR/systemd/omega-image-refresh.timer" /etc/systemd/system/omega-image-refresh.timer
+install -m 0644 "$INSTALL_DIR/systemd/vizion-watchdog.service" /etc/systemd/system/omega-watchdog.service
+install -m 0644 "$INSTALL_DIR/systemd/vizion-watchdog.timer" /etc/systemd/system/omega-watchdog.timer
+install -m 0644 "$INSTALL_DIR/systemd/vizion-image-refresh.service" /etc/systemd/system/omega-image-refresh.service
+install -m 0644 "$INSTALL_DIR/systemd/vizion-image-refresh.timer" /etc/systemd/system/omega-image-refresh.timer
 systemctl daemon-reload
 systemctl enable --now omega-panel.service
 systemctl enable --now omega-node.service
@@ -311,7 +314,7 @@ if [[ "$NODE_ONLY" -eq 0 ]]; then
   echo " Hostname: ${OMEGA_HOSTNAME:-rgnodes-vps}"
   echo " Panel: http://127.0.0.1:${OMEGA_PORT:-5000}"
   echo " Login: admin / admin (change after the first login)"
-  echo " Menu: sudo bash omega.sh"
+  echo " Menu: sudo bash vizion.sh"
   echo " Install path: $INSTALL_DIR"
   echo " Primary backend: Incus (containers + QEMU VMs)"
   echo " KVM/libvirt/QEMU: capability detected above"

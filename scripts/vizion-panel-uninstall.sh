@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Vizion Panel - uninstall the panel services.
 #
-#   sudo bash scripts/omega-panel-uninstall.sh           # services only, keep data
-#   sudo bash scripts/omega-panel-uninstall.sh --purge   # also delete code/database/config
+#   sudo bash scripts/vizion-panel-uninstall.sh           # services only, keep data
+#   sudo bash scripts/vizion-panel-uninstall.sh --purge   # also delete code/database/config
 #
-# The node agent can be removed separately with scripts/omega-node-uninstall.sh.
+# The node agent can be removed separately with scripts/vizion-node-uninstall.sh.
 set -Eeuo pipefail
 
 INSTALL_DIR="${OMEGA_INSTALL_DIR:-/opt/omega-panel}"
@@ -17,7 +17,7 @@ for arg in "$@"; do
         --purge) PURGE=1 ;;
         --help|-h)
             cat <<EOF
-Usage: sudo bash scripts/omega-panel-uninstall.sh [--purge]
+Usage: sudo bash scripts/vizion-panel-uninstall.sh [--purge]
 
   --purge   also delete ${INSTALL_DIR}, ${DATA_DIR} and ${CONFIG_DIR}
 EOF
@@ -26,7 +26,7 @@ EOF
 done
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-[[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash scripts/omega-panel-uninstall.sh [--purge]"
+[[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash scripts/vizion-panel-uninstall.sh [--purge]"
 command -v systemctl >/dev/null 2>&1 || die "systemd is required"
 
 UNITS=(omega-panel.service omega-node.service omega-jobs.service omega-bot.service omega-watchdog.timer omega-image-refresh.timer)

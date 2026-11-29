@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/install.s
 
 The script downloads the repository into a temporary directory and shows the same menu;
 nothing stays on the machine except what `setup.sh` installs. From a checkout use
-`sudo bash omega.sh`. The menu clears the screen on every loop and after each action, so
+`sudo bash vizion.sh`. The menu clears the screen on every loop and after each action, so
 old output never mixes with the next menu.
 
 ## Install
@@ -43,7 +43,7 @@ old output never mixes with the next menu.
 The fastest way is the single command menu (installs, uninstalls, connects nodes):
 
 ```bash
-sudo bash omega.sh
+sudo bash vizion.sh
 ```
 
 ```
@@ -112,7 +112,7 @@ Admin → **VPS Types (LXC/KVM)** creates instances with an explicit type:
 Nesting can be toggled later from the same page, from the VPS API
 (`POST /vps/<id>/nesting`), from Discord (`/nesting`, `!nesting <id> on|off`) or
 through the node agent (`POST /api/container/<id>/nesting`). Non-KVM VMs are
-created by `scripts/omega-nonkvm.sh` from an Ubuntu cloud image with cloud-init
+created by `scripts/vizion-nonkvm.sh` from an Ubuntu cloud image with cloud-init
 (root password + SSH) and a host-forwarded SSH port; the base image can be
 overridden with the `nonkvm_image` panel setting or `OMEGA_NONKVM_BASE_IMAGE`.
 
@@ -188,7 +188,7 @@ disable prefix commands explicitly. `discord.py` is now part of
    exact one-line command and copy button:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/omega.sh \
+curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/vizion.sh \
   | sudo bash -s -- --node-connect \
       --panel http://PANEL_IP:5000 --key ENROLLMENT_KEY \
       --name node-2 --url http://NODE_IP:5001 --type kvm
@@ -200,8 +200,8 @@ curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/omega.sh 
 Manual equivalent:
 
 ```bash
-sudo bash scripts/omega-node-install.sh --type=kvm --bind=0.0.0.0
-sudo bash scripts/omega-node-connect.sh --panel http://PANEL_IP:5000 \
+sudo bash scripts/vizion-node-install.sh --type=kvm --bind=0.0.0.0
+sudo bash scripts/vizion-node-connect.sh --panel http://PANEL_IP:5000 \
   --key ENROLLMENT_KEY --name node-2 --url http://NODE_IP:5001
 sudo ufw allow from PANEL_IP to any port 5001 proto tcp
 ```
@@ -222,13 +222,13 @@ different package set; nothing is ever purged.
 | `none` | agent only | stack already installed |
 
 ```bash
-sudo bash omega.sh --node-install --type=lxc
-sudo bash omega.sh --node-install --type=kvm
-sudo bash omega.sh --node-install --type=incus
-sudo bash omega.sh --node-status            # incus / qemu / lxc / /dev/kvm report
+sudo bash vizion.sh --node-install --type=lxc
+sudo bash vizion.sh --node-install --type=kvm
+sudo bash vizion.sh --node-install --type=incus
+sudo bash vizion.sh --node-status            # incus / qemu / lxc / /dev/kvm report
 ```
 
-The interactive path is **sudo bash omega.sh → 6) Nodes** which offers all three
+The interactive path is **sudo bash vizion.sh → 6) Nodes** which offers all three
 types plus *Connect an installed node to a panel*.
 
 ### Node install / uninstall commands
@@ -237,17 +237,17 @@ Admin → **Node Install / Uninstall** runs the agent scripts on this host, and 
 same commands work from a terminal:
 
 ```bash
-sudo bash scripts/omega-node-install.sh --type=kvm  # install stack + agent
-sudo bash scripts/omega-node-install.sh --check     # stack, service, health
-sudo bash scripts/omega-node-uninstall.sh           # stop, disable, remove the unit
-sudo bash scripts/omega-node-uninstall.sh --purge
+sudo bash scripts/vizion-node-install.sh --type=kvm  # install stack + agent
+sudo bash scripts/vizion-node-install.sh --check     # stack, service, health
+sudo bash scripts/vizion-node-uninstall.sh           # stop, disable, remove the unit
+sudo bash scripts/vizion-node-uninstall.sh --purge
 ```
 
 ### Panel users from the CLI
 
 ```bash
-sudo bash omega.sh --create-user      # prompts for name/email/password/quota/admin
-sudo bash omega.sh                    # menu -> 7) Create panel user
+sudo bash vizion.sh --create-user      # prompts for name/email/password/quota/admin
+sudo bash vizion.sh                    # menu -> 7) Create panel user
 ```
 
 The command creates the login in the panel database, prints the user id and (when
@@ -282,9 +282,9 @@ and in the admin VPS Types table:
 ### Port forwarding
 
 ```bash
-sudo bash scripts/omega-portforward.sh add --listen 8080 --to 10.0.0.5:80
-sudo bash scripts/omega-portforward.sh list
-sudo bash scripts/omega-portforward.sh remove --listen 8080
+sudo bash scripts/vizion-portforward.sh add --listen 8080 --to 10.0.0.5:80
+sudo bash scripts/vizion-portforward.sh list
+sudo bash scripts/vizion-portforward.sh remove --listen 8080
 ```
 
 Each forward runs as `omega-forward-<port>.service` (socat), restarts automatically and

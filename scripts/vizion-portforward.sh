@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Vizion Panel - TCP port forwarding with socat + systemd.
 #
-#   sudo bash scripts/omega-portforward.sh add --listen 8080 --to 10.0.0.5:80
-#   sudo bash scripts/omega-portforward.sh list
-#   sudo bash scripts/omega-portforward.sh remove --listen 8080
-#   sudo bash scripts/omega-portforward.sh --interactive
+#   sudo bash scripts/vizion-portforward.sh add --listen 8080 --to 10.0.0.5:80
+#   sudo bash scripts/vizion-portforward.sh list
+#   sudo bash scripts/vizion-portforward.sh remove --listen 8080
+#   sudo bash scripts/vizion-portforward.sh --interactive
 #
 # Each forward becomes omega-forward-<listen>.service, restarts automatically
 # and survives reboots.
@@ -25,10 +25,10 @@ usage() {
 Vizion port forwarding (socat)
 
 Usage:
-  sudo bash scripts/omega-portforward.sh add --listen 8080 --to 10.0.0.5:80
-  sudo bash scripts/omega-portforward.sh list
-  sudo bash scripts/omega-portforward.sh remove --listen 8080
-  sudo bash scripts/omega-portforward.sh --interactive
+  sudo bash scripts/vizion-portforward.sh add --listen 8080 --to 10.0.0.5:80
+  sudo bash scripts/vizion-portforward.sh list
+  sudo bash scripts/vizion-portforward.sh remove --listen 8080
+  sudo bash scripts/vizion-portforward.sh --interactive
 
   --listen PORT   host port to open
   --to HOST:PORT  destination (VPS IP and port)

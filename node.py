@@ -571,7 +571,7 @@ def ensure_lxc_ssh_access(name):
 
 def nonkvm_action(name, action, extra=None, timeout=300):
     """Run the shared QEMU TCG helper for a non-KVM instance on this node."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'omega-nonkvm.sh')
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'vizion-nonkvm.sh')
     if not os.path.isfile(script):
         return 127, 'non-KVM helper script is missing on this node'
     try:
@@ -751,7 +751,7 @@ def create_container():
         return jsonify({'error': 'KVM is not available on this node (/dev/kvm missing)'}), 400
 
     if vps_type == 'nonkvm':
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'omega-nonkvm.sh')
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'vizion-nonkvm.sh')
         if not os.path.isfile(script):
             return jsonify({'error': 'Non-KVM helper script is missing on this node'}), 500
         try:
@@ -776,6 +776,7 @@ def create_container():
             if '=' in line:
                 key, _, value = line.partition('=')
                 info[key.strip()] = value.strip()
+        _open_firewall_port(info.get('OMEGA_SSH_PORT', ''))
         return jsonify({'status': 'ok', 'container_id': name, 'name': name,
                         'vps_type': 'nonkvm', 'nesting': nesting,
                         'ssh_port': info.get('OMEGA_SSH_PORT', ''),
@@ -1134,6 +1135,10 @@ def container_ssh_access(container_id):
     password = str(data.get('password') or '').strip()
     try:
         if vps_type == 'nonkvm' or is_nonkvm(container_id):
+            if data.get('repair'):
+                # Re-run cloud-init so password logins work on guests created
+                # before the sshd drop-in existed.
+                nonkvm_action(container_id, 'fix-ssh', timeout=420)
             env = nonkvm_env(container_id)
             try:
                 port = int(env.get('PORT') or 0)

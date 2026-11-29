@@ -9,4 +9,4 @@ Group=omega-panel
 WorkingDirectory=/opt/omega-panel
 Environment=PYTHONPATH=/opt/omega-panel
 EnvironmentFile=-/etc/omega-panel/omega.env
-ExecStart=/opt/omega-panel/scripts/omega-watchdog.sh
+ExecStart=/opt/omega-panel/scripts/vizion-watchdog.sh

@@ -681,7 +681,7 @@ def _store_vps_ssh(vps_id, host, port, password=None):
     finally:
         conn.close()
 
-def _provision_ssh_access(vps_id):
+def _provision_ssh_access(vps_id, repair=False):
     """Give a VPS a real host:port + root password for Termius/ssh.
 
     Stores what it finds on the VPS row and returns
@@ -705,7 +705,8 @@ def _provision_ssh_access(vps_id):
         result, code = call_node_api(
             node["node_url"], node["api_key"],
             f"/api/container/{container_id}/ssh-access", method="POST",
-            data={"password": password, "vps_type": kind}, timeout=240)
+            data={"password": password, "vps_type": kind, "repair": bool(repair)},
+            timeout=420)
         if code in (404, 405):
             raise RuntimeError("The node agent on this node is outdated and cannot expose SSH. "
                                "Run the panel update command on that node, then press "
@@ -717,6 +718,20 @@ def _provision_ssh_access(vps_id):
         port = int(result.get("ssh_port") or 0)
         password = str(result.get("password") or password)
     elif kind == "nonkvm":
+        if repair:
+            # Older Non-KVM guests refuse password logins because the Ubuntu
+            # cloud image ships PasswordAuthentication no. Re-running their
+            # cloud-init with our sshd drop-in fixes that once.
+            try:
+                from core import vps_types as _repair_types
+            except ImportError:  # pragma: no cover - flat layout
+                import vps_types as _repair_types
+            repaired, repair_output = _repair_types.nonkvm_repair_ssh(container_id)
+            if not repaired:
+                app.logger.warning("Non-KVM SSH repair failed for %s: %s",
+                                   container_id, repair_output)
+            else:
+                add_log("info", f"{container_id}: Non-KVM SSH login repaired", "vps")
         stored_password, stored_port = _omega_nonkvm_credentials(container_id)
         password = stored_password or password
         try:
@@ -3712,6 +3727,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             {% else %}
                             <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
                             {% endif %}
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">SSH connect na ho to 2&ndash;5 minute baad retry karein (naya VPS boot ho raha hota hai). Phir bhi fail ho to neeche se password reset karein &mdash; yeh guest ka SSH password-login dobara set karta hai.</p>
                             <form method="POST" action="{{ url_for('admin_vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
                             </form>
@@ -4343,6 +4359,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             {% else %}
                             <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
                             {% endif %}
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">SSH connect na ho to 2&ndash;5 minute baad retry karein (naya VPS boot ho raha hota hai). Phir bhi fail ho to neeche se password reset karein &mdash; yeh guest ka SSH password-login dobara set karta hai.</p>
                             <form method="POST" action="{{ url_for('vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
                             </form>
@@ -11515,7 +11532,7 @@ def terminal_create_session(vps_id):
     askpass_path = None
     if omega_vps_kind(cid) == "nonkvm":
         # A Non-KVM VPS is not an Incus instance: open the shell over the
-        # forwarded SSH port that scripts/omega-nonkvm.sh already exposes.
+        # forwarded SSH port that scripts/vizion-nonkvm.sh already exposes.
         argv, env, askpass_path = _omega_nonkvm_terminal(cid)
         if not argv:
             os.close(master_fd)
@@ -12518,7 +12535,7 @@ def vps_ssh_setup(vps_id):
         flash('VPS not found', 'error')
         return redirect(url_for('dashboard'))
     try:
-        access = _provision_ssh_access(vps_id)
+        access = _provision_ssh_access(vps_id, repair=True)
     except Exception as exc:
         add_log('error', f"SSH setup failed for {vps['container_name']}: {exc}", 'vps')
         flash(f'SSH access could not be prepared: {exc}', 'error')
@@ -12536,7 +12553,7 @@ def admin_vps_ssh_setup(vps_id):
         flash('VPS not found', 'error')
         return redirect(url_for('admin_all_vps'))
     try:
-        access = _provision_ssh_access(vps_id)
+        access = _provision_ssh_access(vps_id, repair=True)
     except Exception as exc:
         add_log('error', f"SSH setup failed for {vps['container_name']}: {exc}", 'vps')
         flash(f'SSH access could not be prepared: {exc}', 'error')
@@ -13409,7 +13426,7 @@ def _omega_node_connect_command(node, node_type=None, panel_url=None, key=None):
     if not node_url:
         node_url = f"http://{host}:5001"
     return (
-        "curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/omega.sh "
+        "curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/vizion.sh "
         f"| sudo bash -s -- --node-connect --panel {shlex.quote(panel_url)}"
         f" --key {shlex.quote(key)} --name {shlex.quote(str(node_name))}"
         f" --url {shlex.quote(node_url)} --type {shlex.quote(node_type)}"
@@ -13441,7 +13458,7 @@ def _omega_node_connect_token(node, node_type=None, panel_url=None, key=None):
 
 
 def _omega_node_token_command(node, node_type=None):
-    return ("curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/omega.sh "
+    return ("curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vpanel/main/vizion.sh "
             "| sudo bash -s -- --node-connect --token "
             + _omega_node_connect_token(node, node_type))
 
@@ -13666,7 +13683,7 @@ canvas{position:fixed;inset:0;pointer-events:none;z-index:5}
 <p class="sub" style="margin:0 0 8px">Option A · short command with token</p>
 <pre id="tokcmd">{{ token_command }}</pre>
 <div class="row" style="margin-bottom:16px"><button onclick="copyEl('tokcmd',this)">Copy command</button><button class="ghost" onclick="copyEl('tok',this)">Copy token only</button></div>
-<p class="sub" style="margin:0 0 8px">Token (for <code>sudo bash omega.sh --node-connect --token TOKEN</code>)</p>
+<p class="sub" style="margin:0 0 8px">Token (for <code>sudo bash vizion.sh --node-connect --token TOKEN</code>)</p>
 <pre id="tok" style="min-height:0">{{ token }}</pre>
 <p class="sub" style="margin:16px 0 8px">Option B · full command with every value visible</p>
 <pre id="cmd">{{ command }}</pre>
@@ -13687,7 +13704,7 @@ canvas{position:fixed;inset:0;pointer-events:none;z-index:5}
 <span>Enrollment key</span><code>{{ enroll_key }}</code>
 <span>Type</span><code>{{ node_type }}</code></div></div>
 
-<p class="sub" style="margin-top:22px">Ticket: the same command is available in <a href="{{ url_for('node_management') }}">Nodes</a> and in the CLI menu <code>sudo bash omega.sh --node-types</code>.</p>
+<p class="sub" style="margin-top:22px">Ticket: the same command is available in <a href="{{ url_for('node_management') }}">Nodes</a> and in the CLI menu <code>sudo bash vizion.sh --node-types</code>.</p>
 </div><script>
 const NODE_ID={{ node['id'] }};
 function copyEl(id,b){const t=document.getElementById(id).innerText.trim();
@@ -15088,7 +15105,7 @@ def _create_vps_for_user(user, data):
                 if vps_type == "lxc":
                     if not _vps_types.capabilities()["incus"]:
                         raise RuntimeError(
-                            "Incus/LXD is not installed on this node. Run 'sudo bash omega.sh --install' "
+                            "Incus/LXD is not installed on this node. Run 'sudo bash vizion.sh --install' "
                             "on it, or select a different node."
                         )
                     container_id = lxc_create(name, os_type, ram, cpu, disk)
@@ -15200,6 +15217,7 @@ def _create_vps_for_user(user, data):
                 app.logger.warning("Direct SSH setup failed for %s: %s", name, exc)
                 add_log("warning", f"{name}: direct SSH could not be prepared ({exc})", "vps")
         if ssh_host and ssh_port:
+            _open_ssh_firewall_port(ssh_port)
             _store_vps_ssh(vps_id, ssh_host, ssh_port, password)
             ssh_link = f"ssh root@{ssh_host} -p {ssh_port}"
             try:
@@ -17630,7 +17648,7 @@ def _omega_nonkvm_write_fix_script(name):
     os.makedirs(state_dir, exist_ok=True)
     # Self-contained repair for guests whose first boot config was rejected by
     # cloud-init (root password never set -> "Permission denied (publickey)").
-    # It does not depend on the installed omega-nonkvm.sh version.
+    # It does not depend on the installed vizion-nonkvm.sh version.
     fix_path = os.path.join(state_dir, "sshx-fix.sh")
     fix_text = r"""#!/bin/bash
 D=__DIR__
@@ -17686,7 +17704,7 @@ bash "$NONKVM" start --name "$NAME"
     fix_text = (fix_text.replace("__DIR__", shlex.quote(state_dir))
                 .replace("__NAME__", shlex.quote(str(name)))
                 .replace("__NONKVM__", shlex.quote(os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)), "scripts", "omega-nonkvm.sh"))))
+                    os.path.dirname(os.path.abspath(__file__)), "scripts", "vizion-nonkvm.sh"))))
     with open(fix_path, "w", encoding="utf-8") as handle:
         handle.write(fix_text)
     os.chmod(fix_path, 0o700)
@@ -17811,7 +17829,7 @@ done
                   .replace("__CONSOLE__", shlex.quote(os.path.join(state_dir, "console.log")))
                   .replace("__STATEENV__", shlex.quote(os.path.join(state_dir, "state.env")))
                   .replace("__NONKVM__", shlex.quote(os.path.join(
-                      os.path.dirname(os.path.abspath(__file__)), "scripts", "omega-nonkvm.sh")))
+                      os.path.dirname(os.path.abspath(__file__)), "scripts", "vizion-nonkvm.sh")))
                   .replace("__FIXSH__", shlex.quote(os.path.join(state_dir, "sshx-fix.sh")))
                   .replace("__NAME__", shlex.quote(str(name)))
                   .replace("__PORT__", str(int(port)))
@@ -19480,7 +19498,7 @@ def lxc_get_ip(name):
 # --- Shell / exec ----------------------------------------------------------
 #
 # A Non-KVM VPS has no Incus instance to attach to, so the panel reaches it over
-# the host-forwarded SSH port that scripts/omega-nonkvm.sh already sets up.
+# the host-forwarded SSH port that scripts/vizion-nonkvm.sh already sets up.
 
 def _omega_nonkvm_credentials(name):
     password = ""
@@ -19585,7 +19603,7 @@ def _omega_nonkvm_terminal(name):
         "OMEGA_FIX": fix_path,
         "OMEGA_STATE": state_dir,
         "OMEGA_NONKVM": os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                     "scripts", "omega-nonkvm.sh"),
+                                     "scripts", "vizion-nonkvm.sh"),
     })
     script = r"""
 OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no
@@ -20135,6 +20153,8 @@ _OMEGA_CREATE_UI = r"""
 .ocp-err{margin:12px 0 0;padding:10px 12px;border-radius:12px;background:rgba(255,100,124,.12);border:1px solid rgba(255,100,124,.4);color:#ffb3c1;font-size:12px;text-align:left;max-height:150px;overflow:auto;white-space:pre-wrap;display:none}
 .ocp-creds{display:none;margin:14px 0 0;padding:12px;border-radius:16px;background:rgba(255,255,255,.05);border:1px solid rgba(168,85,247,.28);text-align:left;gap:7px;flex-direction:column}
 #omega-create-progress.done .ocp-creds{display:flex}
+.ocp-note{display:none;margin:4px 0 0;font-size:11px;line-height:1.55;color:#a99cc6;text-align:left}
+#omega-create-progress.done .ocp-note{display:block}
 .ocp-cred-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px}
 .ocp-cred-row span{color:#a99cc6;min-width:64px}
 .ocp-cred-row code{flex:1;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#f0e9ff;background:rgba(0,0,0,.32);padding:4px 8px;border-radius:8px;overflow-wrap:anywhere}
@@ -20160,6 +20180,7 @@ _OMEGA_CREATE_UI = r"""
     <div class="ocp-bar"><i></i></div>
     <div class="ocp-meta"><span class="ocp-pct">0%</span><span class="ocp-time">0s</span></div>
     <div class="ocp-creds"></div>
+    <p class="ocp-note">Naya VPS (khaas kar Non-KVM) boot hone me 2&ndash;5 minute leta hai, SSH uske baad hi connect hoga. Phir bhi na chale to VPS page par <strong>Reset SSH password</strong> dabayein.</p>
     <div class="ocp-err"></div>
     <div class="ocp-actions"><button type="button" class="primary" data-act="retry">Try again</button><button type="button" data-act="close">Close</button></div>
   </div>
@@ -20538,9 +20559,9 @@ def _omega_nonkvm_state_report(name):
 def _omega_host_readiness():
     """Tools the Non-KVM and SSHX paths need on this host."""
     root = app.root_path
-    candidates = [os.path.join(root, "scripts", "omega-nonkvm.sh"),
-                  "/opt/omega-panel/scripts/omega-nonkvm.sh",
-                  os.path.join(os.path.dirname(root), "scripts", "omega-nonkvm.sh")]
+    candidates = [os.path.join(root, "scripts", "vizion-nonkvm.sh"),
+                  "/opt/omega-panel/scripts/vizion-nonkvm.sh",
+                  os.path.join(os.path.dirname(root), "scripts", "vizion-nonkvm.sh")]
     found = [path for path in candidates if os.path.isfile(path)]
     nonkvm_dir = os.environ.get("OMEGA_NONKVM_DIR") or "/var/lib/omega-panel/nonkvm"
     return {
@@ -20788,10 +20809,10 @@ def _omega_wait_guest_ssh(name, port, password, timeout=420, report=None):
 
 @app.after_request
 def _omega_static_no_cache(resp):
-    """omega.js changes with every release; a cached copy hides new animations."""
+    """vizion.js changes with every release; a cached copy hides new animations."""
     try:
         path = str(getattr(request, "path", "") or "")
-        if path.endswith(("/static/js/omega.js", "/static/css/omega.css")):
+        if path.endswith(("/static/js/vizion.js", "/static/css/vizion.css")):
             resp.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
     except Exception:
         pass

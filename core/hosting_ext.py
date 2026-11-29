@@ -382,12 +382,12 @@ ADMIN_NODE_TOOLS_BODY = """
       <button class="x-btn x-danger" name="action" value="uninstall" type="submit">Uninstall node</button>
     </form>
     <p class="x-note" style="margin-top:12px">Equivalent terminal commands:</p>
-    <pre class="x-pre">sudo bash scripts/omega-node-install.sh --type=lxc    # containers only
-sudo bash scripts/omega-node-install.sh --type=kvm    # QEMU/KVM + libvirt
-sudo bash scripts/omega-node-install.sh --type=incus  # containers + VMs
-sudo bash scripts/omega-node-install.sh --check       # stack + agent status
-sudo bash scripts/omega-node-uninstall.sh
-sudo bash scripts/omega-node-uninstall.sh --purge</pre>
+    <pre class="x-pre">sudo bash scripts/vizion-node-install.sh --type=lxc    # containers only
+sudo bash scripts/vizion-node-install.sh --type=kvm    # QEMU/KVM + libvirt
+sudo bash scripts/vizion-node-install.sh --type=incus  # containers + VMs
+sudo bash scripts/vizion-node-install.sh --check       # stack + agent status
+sudo bash scripts/vizion-node-uninstall.sh
+sudo bash scripts/vizion-node-uninstall.sh --purge</pre>
   </div>
 </div>
 <div class="x-card">
@@ -395,9 +395,9 @@ sudo bash scripts/omega-node-uninstall.sh --purge</pre>
   <div class="x-row"><span>Enrollment key</span><span><code>{{ enroll_key or 'not generated yet' }}</code></span></div>
   <div class="x-row"><span>Panel URL</span><span>{{ panel_url }}</span></div>
   <p class="x-note">The easiest path is Admin &rarr; Nodes &rarr; Add Node: enter a name and the VPS IP, pick LXC / KVM / Incus and copy the generated one-line command. Manual equivalent:</p>
-  <pre class="x-pre">sudo bash scripts/omega-node-install.sh --type=lxc --bind=0.0.0.0
-sudo bash scripts/omega-node-connect.sh --panel {{ panel_url }} --key {{ enroll_key }} --name NODE-NAME --url http://NODE_IP:5001</pre>
-  <p class="x-note">Or on the node run <code>sudo bash omega.sh</code> and choose option 6 (Nodes) &rarr; 4 (Connect an installed node).</p>
+  <pre class="x-pre">sudo bash scripts/vizion-node-install.sh --type=lxc --bind=0.0.0.0
+sudo bash scripts/vizion-node-connect.sh --panel {{ panel_url }} --key {{ enroll_key }} --name NODE-NAME --url http://NODE_IP:5001</pre>
+  <p class="x-note">Or on the node run <code>sudo bash vizion.sh</code> and choose option 6 (Nodes) &rarr; 4 (Connect an installed node).</p>
 </div>
 {% if output %}
 <div class="x-card">
@@ -1022,9 +1022,9 @@ def register_hosting_extensions(app, deps) -> None:
         if request.method == "POST":
             action = (request.form.get("action") or "check").strip()
             commands = {
-                "check": (scripts_dir / "omega-node-install.sh", ["--check"]),
-                "install": (scripts_dir / "omega-node-install.sh", []),
-                "uninstall": (scripts_dir / "omega-node-uninstall.sh", []),
+                "check": (scripts_dir / "vizion-node-install.sh", ["--check"]),
+                "install": (scripts_dir / "vizion-node-install.sh", []),
+                "uninstall": (scripts_dir / "vizion-node-uninstall.sh", []),
             }
             if action not in commands:
                 flash("Unknown action.", "error")
@@ -1584,8 +1584,8 @@ def register_hosting_extensions(app, deps) -> None:
                     html = html.replace("</body>", widget + "</body>", 1)
                 else:
                     html += widget
-            anim = ('<script src="/static/js/omega.js" defer></script>'
-                    if "/static/js/omega.js" not in html else "")
+            anim = ('<script src="/static/js/vizion.js" defer></script>'
+                    if "/static/js/vizion.js" not in html else "")
             if "</body>" in html:
                 html = html.replace("</body>", anim + "<!--omega-host-ext--></body>", 1)
             else:

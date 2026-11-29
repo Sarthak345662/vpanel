@@ -15,6 +15,7 @@
 #   ip       --name N
 #   nesting  --name N --state on|off       (persist for the next boot)
 #   nesting  --name N --show
+#   fix-ssh  --name N                      (re-run cloud-init: password SSH login)
 #
 # Requirements: qemu-system-x86_64, qemu-img, cloud-localds (cloud-image-utils).
 set -Eeuo pipefail
@@ -31,7 +32,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 note() { echo "[nonkvm] $*" >&2; }
 
 ACTION="${1:-}"
-[[ -n "$ACTION" ]] || die "Missing action (create|start|stop|destroy|status|ip|nesting)"
+[[ -n "$ACTION" ]] || die "Missing action (create|start|stop|destroy|status|ip|nesting|fix-ssh)"
 shift
 
 NAME=""; ALIAS="ubuntu-22.04"; CPU="2"; RAM_MB="2048"; DISK_GB="20"
@@ -166,8 +167,19 @@ chpasswd:
     - {name: root, password: "${password}", type: text}
 package_update: false
 package_upgrade: false
+write_files:
+  # Ubuntu/Debian cloud images ship PasswordAuthentication no in
+  # 50-cloud-init.conf, so "ssh root@host -p port" was refused even though the
+  # root password was set. A drop-in later in the alphabet wins over it.
+  - path: /etc/ssh/sshd_config.d/99-vizion-ssh.conf
+    permissions: '0644'
+    content: |
+      PermitRootLogin yes
+      PasswordAuthentication yes
+      KbdInteractiveAuthentication yes
+      UsePAM yes
 runcmd:
-  - [ sh, -c, "sed -i 's/^#\\{0,1\\}PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config; systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true" ]
+  - [ sh, -c "rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf /etc/ssh/sshd_config.d/60-cloudimg-settings.conf; systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true; systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true" ]
 EOF
   cat >"${STATE_DIR}/meta-data" <<EOF
 instance-id: iid-${NAME}
@@ -318,6 +330,22 @@ do_destroy() {
   echo "OMEGA_STATUS=destroyed"
 }
 
+do_fixssh() {
+  need qemu-system-x86_64
+  need cloud-localds
+  [[ -f "${STATE_DIR}/disk.qcow2" ]] || die "Instance does not exist: ${NAME}"
+  local password; password="$(state_value SSH_PASSWORD "")"
+  [[ -n "$password" ]] || die "No root password is recorded for ${NAME}"
+  write_seed "$password"
+  # cloud-init only reruns for a new instance-id, so bump it and rebuild the seed.
+  sed -i "s/^instance-id:.*/instance-id: iid-${NAME}-$(date +%s)/" "${STATE_DIR}/meta-data"
+  cloud-localds "${STATE_DIR}/seed.iso" "${STATE_DIR}/user-data" "${STATE_DIR}/meta-data"
+  do_stop >/dev/null 2>&1 || true
+  qemu_boot
+  echo "OMEGA_STATUS=running"
+  echo "OMEGA_SSH_REPAIRED=1"
+}
+
 do_status() {
   [[ -f "${STATE_DIR}/disk.qcow2" ]] || die "Instance does not exist: ${NAME}"
   if pid_alive; then echo "OMEGA_STATUS=running"; else echo "OMEGA_STATUS=stopped"; fi
@@ -352,5 +380,6 @@ case "$ACTION" in
   status) do_status ;;
   ip) do_ip ;;
   nesting) do_nesting ;;
+  fix-ssh) do_fixssh ;;
   *) die "Unknown action: $ACTION" ;;
 esac

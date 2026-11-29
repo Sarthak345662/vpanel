@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Vizion Panel - install the node stack AND the node agent on this host.
 #
-#   sudo bash scripts/omega-node-install.sh                     # auto-detect stack
-#   sudo bash scripts/omega-node-install.sh --type=lxc          # containers only
-#   sudo bash scripts/omega-node-install.sh --type=kvm          # QEMU/KVM + libvirt
-#   sudo bash scripts/omega-node-install.sh --type=incus        # containers + VMs
-#   sudo bash scripts/omega-node-install.sh --check             # status only
+#   sudo bash scripts/vizion-node-install.sh                     # auto-detect stack
+#   sudo bash scripts/vizion-node-install.sh --type=lxc          # containers only
+#   sudo bash scripts/vizion-node-install.sh --type=kvm          # QEMU/KVM + libvirt
+#   sudo bash scripts/vizion-node-install.sh --type=incus        # containers + VMs
+#   sudo bash scripts/vizion-node-install.sh --check             # status only
 #
 # LXC, KVM and Incus are different stacks: this script installs exactly the one
 # you ask for and never purges an existing LXD/Incus installation.
@@ -29,7 +29,7 @@ for arg in "$@"; do
       cat <<EOF
 Vizion node installer
 
-Usage: sudo bash scripts/omega-node-install.sh [--check] [--type=lxc|kvm|incus]
+Usage: sudo bash scripts/vizion-node-install.sh [--check] [--type=lxc|kvm|incus]
                                                 [--bind=ADDR]
 
   --type=lxc     plain LXC userland + Incus container backend (no QEMU/libvirt)
@@ -80,7 +80,7 @@ if [[ "$MODE" == "check" ]]; then
 fi
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-[[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash scripts/omega-node-install.sh"
+[[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash scripts/vizion-node-install.sh"
 have systemctl || die "systemd is required"
 
 case "$NODE_TYPE" in
@@ -205,7 +205,7 @@ if [[ "$(readlink -f "$APP_DIR")" != "$(readlink -f "$INSTALL_DIR")" ]]; then
   cp -a "$APP_DIR/core" "$INSTALL_DIR/core"
   install -d "$INSTALL_DIR/scripts" "$INSTALL_DIR/systemd"
   cp -a "$APP_DIR/scripts/." "$INSTALL_DIR/scripts/"
-  cp -a "$APP_DIR/systemd/omega-node.service" "$INSTALL_DIR/systemd/omega-node.service"
+  cp -a "$APP_DIR/systemd/vizion-node.service" "$INSTALL_DIR/systemd/omega-node.service"
 fi
 
 # Give the agent access to the virtualisation sockets.
