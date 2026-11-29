@@ -766,7 +766,7 @@ def create_container():
             ['bash', script, 'create', '--name', name, '--alias', str(image),
              '--cpu', str(parse_cpu_count(cpu) if cpu else 2), '--ram-mb', str(ram_mb),
              '--disk-gb', disk_gb, '--nesting', 'on' if nesting else 'off'],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1200
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=2400
         )
         output = proc.stdout or ''
         if proc.returncode != 0:

@@ -98,34 +98,53 @@ base_image_path() {
   local alias="$1"
   [[ -n "$BASE_IMAGE" ]] && { echo "$BASE_IMAGE"; return; }
   [[ -n "$ENV_BASE_IMAGE" ]] && { echo "$ENV_BASE_IMAGE"; return; }
-  local codename=""
   case "$alias" in
-    ubuntu-22.04|22.04|ubuntu/22.04|jammy) codename="jammy" ;;
-    ubuntu-24.04|24.04|ubuntu/24.04|noble) codename="noble" ;;
+    ubuntu-22.04|22.04|ubuntu/22.04|jammy)
+      echo "${IMAGE_ROOT}/ubuntu-jammy-cloudimg-amd64.qcow2" ;;
+    ubuntu-24.04|24.04|ubuntu/24.04|noble)
+      echo "${IMAGE_ROOT}/ubuntu-noble-cloudimg-amd64.qcow2" ;;
+    debian-12|debian/12|bookworm)
+      echo "${IMAGE_ROOT}/debian-12-genericcloud-amd64.qcow2" ;;
+    debian-13|debian/13|trixie)
+      echo "${IMAGE_ROOT}/debian-13-genericcloud-amd64.qcow2" ;;
     *) return 1 ;;
   esac
-  echo "${IMAGE_ROOT}/ubuntu-${codename}-cloudimg-amd64.qcow2"
 }
 
 ensure_base_image() {
-  local alias="$1" path=""
-  path="$(base_image_path "$alias")" || die "No cloud image mapping for '$alias'. Pass --base-image /path/to/cloud.qcow2 or set OMEGA_NONKVM_BASE_IMAGE."
+  local alias="$1" path="" url=""
+  path="$(base_image_path "$alias")" || die "Non-KVM VPS supports Ubuntu 22.04/24.04 and Debian 12/13 cloud images, not '$alias'. Choose one of those images or pass --base-image /path/to/cloud.qcow2."
   if [[ -s "$path" ]]; then
     note "Using base image ${path}"
     echo "$path"
     return
   fi
-  local codename
   case "$alias" in
-    ubuntu-22.04|22.04|ubuntu/22.04|jammy) codename="jammy" ;;
-    ubuntu-24.04|24.04|ubuntu/24.04|noble) codename="noble" ;;
+    ubuntu-22.04|22.04|ubuntu/22.04|jammy)
+      url="https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img" ;;
+    ubuntu-24.04|24.04|ubuntu/24.04|noble)
+      url="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img" ;;
+    debian-12|debian/12|bookworm)
+      url="https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2" ;;
+    debian-13|debian/13|trixie)
+      url="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2" ;;
     *) die "Base image missing: ${path}" ;;
   esac
   need curl
   mkdir -p "$(dirname "$path")"
-  local url="https://cloud-images.ubuntu.com/${codename}/current/${codename}-server-cloudimg-amd64.img"
   note "Downloading ${url}"
-  curl -fL --retry 3 --retry-delay 2 -o "${path}.part" "$url"
+  # Cloud images are 400-700 MB; a 10 minute cap or a single dropped connection
+  # used to leave a .part file and fail the whole create. Resume when possible.
+  local resume=()
+  [[ -s "${path}.part" ]] && resume=(-C -)
+  if ! curl -fL "${resume[@]}" --retry 6 --retry-delay 3 --retry-all-errors \
+       --connect-timeout 15 --speed-time 120 --speed-limit 1024 \
+       -o "${path}.part" "$url"; then
+    rm -f "${path}.part"
+    curl -fL --retry 6 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
+      -o "${path}.part" "$url" || die "Could not download the base image from ${url}. Check the node's internet and free disk space, then retry."
+  fi
+  [[ -s "${path}.part" ]] || die "Downloaded base image is empty: ${path}.part"
   mv "${path}.part" "$path"
   echo "$path"
 }

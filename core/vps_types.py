@@ -78,6 +78,30 @@ def _run(cmd: list[str], timeout: int = 120) -> tuple[int, str]:
         return 124, f"Command timed out after {timeout}s: {' '.join(cmd)}"
 
 
+_PROGRESS_LINE = re.compile(
+    r"^\s*(?:retrieving|copying|downloading|exporting|importing|unpacking|fetching|"
+    r"creating|starting|adding)\b", re.I)
+_PERCENT_LINE = re.compile(r"^\s*[A-Za-z0-9_\- ./]{1,48}:\s*\d{1,3}(?:\.\d+)?%")
+_DOWNLOAD_HINTS = ("retrieving image", "downloading", "download failed", "connection reset",
+                   "connection refused", "timed out", "timeout", "no space left", "disk quota",
+                   "temporary failure in name resolution", "tls handshake")
+
+
+def error_summary(output: str, limit: int = 1200) -> str:
+    """Last real error lines from an Incus/helper output, without % spam."""
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", str(output or "")) if ln.strip()]
+    real = [ln for ln in lines
+            if not _PROGRESS_LINE.match(ln) and not _PERCENT_LINE.match(ln)]
+    if real:
+        return " | ".join(real[-8:])[:limit]
+    return ""
+
+
+def looks_like_download_failure(output: str) -> bool:
+    lowered = str(output or "").lower()
+    return any(hint in lowered for hint in _DOWNLOAD_HINTS)
+
+
 def capabilities() -> dict:
     """What this host can actually create right now."""
     binary = cli()
@@ -299,7 +323,7 @@ def container_image_ref(alias: str) -> str:
     return ref
 
 
-def ensure_image(image_ref: str, timeout: int = 900) -> tuple[bool, str]:
+def ensure_image(image_ref: str, timeout: int = 1800) -> tuple[bool, str]:
     """Make sure a launchable image exists locally; pull it when missing.
 
     Returns ``(ok, output)``. Pulling here (instead of inside ``incus launch``)
@@ -318,10 +342,14 @@ def ensure_image(image_ref: str, timeout: int = 900) -> tuple[bool, str]:
     code, output = _incus(["image", "show", ref], timeout=60)
     if code == 0:
         return True, ref
-    code, output = _incus(["image", "copy", ref, "local:"], timeout=timeout)
-    if code == 0:
-        return True, output[-400:]
-    return False, output[-800:]
+    for attempt in (1, 2):
+        code, output = _incus(["image", "copy", ref, "local:"], timeout=timeout)
+        if code == 0:
+            return True, output[-400:]
+        if attempt == 1 and looks_like_download_failure(output):
+            continue
+        break
+    return False, error_summary(output) or output[-800:]
 
 
 def status(name: str, vps_type: str = DEFAULT_TYPE) -> dict:
@@ -367,9 +395,10 @@ def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
                 "--disk-gb", str(int(disk_gb)), "--nesting", ("on" if nesting else "off")]
         if image_path:
             args += ["--base-image", image_path]
-        code, output = _run_nonkvm(args)
+        code, output = _run_nonkvm(args, timeout=2400)
         if code != 0:
-            raise VpsTypeError(f"Non-KVM VM creation failed: {output[-1200:]}")
+            detail = error_summary(output) or output[-1200:]
+            raise VpsTypeError(f"Non-KVM VM creation failed: {detail}")
         info = parse_output(output)
         ssh_password = info.get("OMEGA_SSH_PASSWORD", "")
         return {"name": name, "vps_type": vps_type, "nesting": bool(nesting),
@@ -418,7 +447,13 @@ def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
         args += ["-c", "security.privileged=true"]
     if pool_supports_size(pool_driver) and root_device:
         args += ["-d", f"{root_device},size={int(disk_gb)}GiB"]
-    code, output = _run(args, timeout=900)
+    code, output = _run(args, timeout=1800)
+    if code != 0 and looks_like_download_failure(output):
+        # A dropped image download leaves a half-created instance behind; the
+        # next launch would fail with "already exists", so remove it first and
+        # give the pull one more chance.
+        _run([binary, "delete", name, "--force"], timeout=300)
+        code, output = _run(args, timeout=1800)
     lowered = output.lower()
     if code != 0 and "-d" in args and (
             "device not found in profile" in lowered
@@ -427,18 +462,18 @@ def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
         # Some storage drivers reject a per-instance root size: retry without it.
         index = args.index("-d")
         args = args[:index] + args[index + 2:]
-        code, output = _run(args, timeout=900)
+        code, output = _run(args, timeout=1800)
         lowered = output.lower()
     if code != 0 and image_ref != str(image_alias) and ("not found" in lowered or "no such image" in lowered):
         # The translated remote image does not exist; fall back to the original alias.
         _run([binary, "delete", name, "--force"], timeout=60)
         args[2] = str(image_alias)
-        code, output = _run(args, timeout=900)
+        code, output = _run(args, timeout=1800)
     if code != 0 and "exists" in output.lower():
         # A previous switch can leave the old instance (or a half-created one)
         # behind; remove it and retry the launch once.
         _run([binary, "delete", name, "--force"], timeout=300)
-        code, output = _run(args, timeout=900)
+        code, output = _run(args, timeout=1800)
     if code != 0:
         # A failed launch can leave a half-created instance behind.
         _run([binary, "delete", name, "--force"], timeout=60)
@@ -450,7 +485,12 @@ def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
                 "does not provide usable hardware virtualisation (common inside another "
                 "VM). Create an LXC or Non-KVM (QEMU TCG) VPS instead."
             )
-        raise VpsTypeError(f"Instance creation failed ({vps_type}): {output[-1200:]}")
+        detail = error_summary(output)
+        if not detail:
+            detail = ("the node stopped while downloading the image. Check free disk space "
+                      "on the node (df -h) and that it can reach images.linuxcontainers.org, "
+                      "then try again.")
+        raise VpsTypeError(f"Instance creation failed ({vps_type}): {detail}")
     # Some images ignore the launch -c flag; make the nesting state explicit.
     set_nesting(name, vps_type, bool(nesting))
     return {"name": name, "vps_type": vps_type, "nesting": bool(nesting), "raw": output[-2000:]}

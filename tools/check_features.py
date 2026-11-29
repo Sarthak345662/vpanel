@@ -908,6 +908,102 @@ check("node agent exposes the ssh-access endpoint",
       and "def ensure_lxc_ssh_access" in node_source
       and "def container_ssh_access" in node_source, "")
 
+print("SECTION 19", flush=True)
+
+# A create must fail with a real reason, not with image-download percentage
+# spam, and the job must hand both SSH and SSHX details to the dialog.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core"))
+import vps_types as _vt  # noqa: E402
+
+progress_heavy = ("Retrieving image: rootfs: 91% (9.29MB/s)\r"
+                  "Retrieving image: rootfs: 92% (9.34MB/s)\r"
+                  "Error: Failed to download image: Get https://images.linuxcontainers.org: "
+                  "connection reset by peer")
+summary = _vt.error_summary(progress_heavy)
+check("create errors drop image progress lines",
+      "91%" not in summary and "connection reset" in summary, summary)
+check("a progress-only failure still explains itself",
+      _vt.error_summary("Retrieving image: rootfs: 93% (9MB/s)") == "", "")
+check("dropped image downloads are retried, not failed",
+      _vt.looks_like_download_failure(progress_heavy) is True, "")
+
+app_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py"),
+                  encoding="utf-8").read()
+node_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "node.py"),
+                   encoding="utf-8").read()
+nonkvm_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                  "scripts", "omega-nonkvm.sh"), encoding="utf-8").read()
+check("remote creates wait for slow image downloads", "timeout=2400" in app_source, "")
+check("node agent waits for slow Non-KVM boots", "timeout=2400" in node_source, "")
+check("lxc creates wait for slow image pulls", "timeout=1800" in app_source, "")
+check("the dialog advances while the image downloads", "omega-create-heartbeat" in app_source, "")
+check("Non-KVM accepts Debian cloud images too",
+      "debian-12-genericcloud-amd64.qcow2" in nonkvm_source, "")
+check("base image download retries instead of giving up", "--retry 6" in nonkvm_source, "")
+
+# The success dialog shows the SSH details and the SSHX link together.
+check("create dialog renders SSH credentials",
+      "ocp-cred-row" in app_source and "addCredRow('Host'" in app_source
+      and "addCredRow('Password'" in app_source, "")
+check("create dialog opens the SSHX link", "Open SSHX" in app_source, "")
+check("create dialog shows an improved loading ring",
+      "ocp-orbit" in app_source and "ocp-shimmer" in app_source
+      and "ocp-halo-ring" in app_source, "")
+
+# Job result carries the credentials to the UI.
+real_create = panel._create_vps_for_user
+panel._create_vps_for_user = lambda user_row, payload: {
+    "vps_id": ssh_vps_id, "name": "omega-check-lxc", "username": "root",
+    "password": "job-secret", "ssh_host": "203.0.113.10", "ssh_port": "22011",
+    "sshx_link": "https://sshx.io/s/joblink",
+}
+panel.omega_create_jobs_schema()
+conn = panel.get_db()
+job_row_id = conn.execute(
+    "INSERT INTO vps_create_jobs(admin_id, user_id, vps_type, status, progress, message)"
+    " VALUES(?,?,?,?,?,?)", (admin_id, admin_id, "lxc", "queued", 0, "")).lastrowid
+conn.commit()
+conn.close()
+real_forget = panel._omega_forget_backend
+panel._omega_forget_backend = lambda *a, **k: None
+try:
+    panel._omega_run_create_job(job_row_id, {"id": admin_id}, {"vps_type": "lxc"},
+                                "http://localhost")
+    deadline = time.time() + 20
+    job_done = None
+    while time.time() < deadline:
+        conn = panel.get_db()
+        job_done = conn.execute("SELECT * FROM vps_create_jobs WHERE id=?",
+                                (job_row_id,)).fetchone()
+        conn.close()
+        if job_done and job_done["status"] in ("done", "error"):
+            break
+        time.sleep(0.2)
+finally:
+    panel._create_vps_for_user = real_create
+    panel._omega_forget_backend = real_forget
+
+import json as _json  # noqa: E402
+job_result = {}
+try:
+    job_result = _json.loads(job_done["result"]) if job_done and job_done["result"] else {}
+except Exception:
+    job_result = {}
+check("finished job keeps the SSH details", job_result.get("ssh_host") == "203.0.113.10"
+      and job_result.get("ssh_password") == "job-secret", str(job_result))
+check("finished job keeps the SSHX link",
+      job_result.get("sshx_link") == "https://sshx.io/s/joblink", str(job_result))
+
+job_client = panel.app.test_client()
+with job_client.session_transaction() as job_sess:
+    job_sess["user_id"] = admin_id
+    job_sess["is_admin"] = True
+api = job_client.get("/api/vps-create/%d" % job_row_id)
+api_data = api.get_json() or {}
+check("job API returns credentials to the dialog",
+      api.status_code == 200 and (api_data.get("credentials") or {}).get("ssh_port") == "22011",
+      str(api_data)[:200])
+
 print()
 if failures:
     print("FAILURES:", len(failures))

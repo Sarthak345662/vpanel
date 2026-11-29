@@ -407,11 +407,11 @@ def lxc_create(name, os_type='ubuntu-22.04', ram='2GB', cpu='1 vCPU', disk='20GB
     for source in _omega_image_sources(os_type):
         payload = dict(payload_base)
         payload['source'] = source
-        code, resp = _lxd_request('POST', '/1.0/instances', data=payload)
+        code, resp = _lxd_request('POST', '/1.0/instances', data=payload, timeout=1800)
         if code not in (200, 201, 202):
             failure = resp.get('error', resp) if isinstance(resp, dict) else resp
         elif isinstance(resp, dict) and resp.get('operation'):
-            failure = _omega_wait_lxd_operation(resp['operation'], timeout=600)
+            failure = _omega_wait_lxd_operation(resp['operation'], timeout=1800)
         else:
             failure = None
         if failure is None:
@@ -15065,30 +15065,55 @@ def _create_vps_for_user(user, data):
         _omega_report(data, 18, f"Creating the {_OMEGA_TYPE_LABELS.get(vps_type, vps_type)} "
                                 f"on {node['name']}… (the first boot can take a few minutes)",
                       vps_type=vps_type)
-        if node["is_local"]:
-            if vps_type == "lxc":
-                if not _vps_types.capabilities()["incus"]:
-                    raise RuntimeError(
-                        "Incus/LXD is not installed on this node. Run 'sudo bash omega.sh --install' "
-                        "on it, or select a different node."
+        # An image pull is the slowest part of a create and prints nothing the
+        # job can report, so the dialog used to sit frozen on 18% (and an idle
+        # job looked dead after ten minutes). Keep a real message moving while
+        # the node downloads and unpacks the image.
+        stop_heartbeat = threading.Event()
+
+        def _omega_create_heartbeat():
+            pct = 20
+            while not stop_heartbeat.wait(12):
+                pct = min(pct + 2, 58)
+                _omega_report(
+                    data, pct,
+                    "Preparing the image and the instance on %s… (the first boot can take "
+                    "several minutes)" % node["name"], vps_type=vps_type)
+
+        heartbeat = threading.Thread(target=_omega_create_heartbeat,
+                                     name="omega-create-heartbeat", daemon=True)
+        heartbeat.start()
+        try:
+            if node["is_local"]:
+                if vps_type == "lxc":
+                    if not _vps_types.capabilities()["incus"]:
+                        raise RuntimeError(
+                            "Incus/LXD is not installed on this node. Run 'sudo bash omega.sh --install' "
+                            "on it, or select a different node."
+                        )
+                    container_id = lxc_create(name, os_type, ram, cpu, disk)
+                else:
+                    instance_info = _vps_types.create_instance(
+                        name, image, vps_type, nesting, cpu_cores, ram_mb, disk_gb
                     )
-                container_id = lxc_create(name, os_type, ram, cpu, disk)
+                    container_id = instance_info.get("name") or name
             else:
-                instance_info = _vps_types.create_instance(
-                    name, image, vps_type, nesting, cpu_cores, ram_mb, disk_gb
-                )
-                container_id = instance_info.get("name") or name
-        else:
-            payload = {"name": name, "image": image, "ram": ram, "cpu": cpu, "disk": disk,
-                       "vps_type": vps_type, "nesting": bool(nesting)}
-            result, status = call_node_api(node["node_url"], node["api_key"], "/api/container/create",
-                                           method="POST", data=payload)
-            if status not in (200, 201) or result.get("error"):
-                raise RuntimeError(result.get("error", "Remote node create failed"))
-            container_id = result["container_id"]
-            if vps_type == "nonkvm":
-                # The node prepares the QEMU guest and returns its SSH details.
-                instance_info = result
+                payload = {"name": name, "image": image, "ram": ram, "cpu": cpu, "disk": disk,
+                           "vps_type": vps_type, "nesting": bool(nesting)}
+                # Image downloads and the first boot routinely take longer than
+                # five minutes on a remote node; timing out there reported a
+                # failure while the node was still building the VPS.
+                result, status = call_node_api(node["node_url"], node["api_key"],
+                                               "/api/container/create", method="POST",
+                                               data=payload, timeout=2400)
+                if status not in (200, 201) or result.get("error"):
+                    raise RuntimeError(result.get("error", "Remote node create failed"))
+                container_id = result["container_id"]
+                if vps_type == "nonkvm":
+                    # The node prepares the QEMU guest and returns its SSH details.
+                    instance_info = result
+        finally:
+            stop_heartbeat.set()
 
         # Every step from here on gets its own progress tick and a hard time
         # budget. Before this, a slow guest (an image without sshd, no apt
@@ -15202,7 +15227,7 @@ def _create_vps_for_user(user, data):
             "password": password, "panel_link": panel_link,
             "os_type": os_type, "ram": ram, "cpu": cpu, "disk": disk,
             "server_type": server_type, "vps_type": vps_type, "nesting": nesting,
-            "ssh_host": ssh_host, "ssh_port": ssh_port
+            "ssh_host": ssh_host, "ssh_port": ssh_port, "sshx_link": ssh_link
         }
         _notify_vps_created(user, credentials)
         log_activity(user["id"], "create_vps", "vps",
@@ -19789,10 +19814,15 @@ def omega_create_jobs_schema(conn=None):
                    progress INTEGER DEFAULT 0,
                    message TEXT DEFAULT '',
                    error TEXT DEFAULT '',
+                   result TEXT DEFAULT '',
                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                )"""
         )
+        try:
+            conn.execute("ALTER TABLE vps_create_jobs ADD COLUMN result TEXT DEFAULT ''")
+        except Exception:
+            pass
         conn.commit()
     finally:
         if own:
@@ -19832,8 +19862,20 @@ def _omega_run_create_job(job_id, user_row, payload, base_url):
                 _omega_job_update(job_id, status='running', progress=8,
                                   message='Checking node capacity…')
                 creds = _create_vps_for_user(user_row, dict(payload, _job_id=job_id))
+                ssh_host = str(creds.get("ssh_host") or "")
+                ssh_port = str(creds.get("ssh_port") or "")
+                result = {
+                    "ssh_host": ssh_host,
+                    "ssh_port": ssh_port,
+                    "ssh_user": creds.get("username") or "root",
+                    "ssh_password": creds.get("password") or "",
+                    "ssh_command": (("ssh root@%s -p %s" % (ssh_host, ssh_port))
+                                    if ssh_host and ssh_port else ""),
+                    "sshx_link": str(creds.get("sshx_link") or ""),
+                }
                 _omega_job_update(job_id, status='done', progress=100,
-                                  message='VPS ready', vps_id=creds.get('vps_id'))
+                                  message='VPS ready', vps_id=creds.get('vps_id'),
+                                  result=json.dumps(result))
                 _omega_forget_backend(creds.get('name'))
             except Exception as exc:
                 app.logger.exception("Async VPS creation failed (job %s)", job_id)
@@ -19945,6 +19987,13 @@ def omega_vps_create_job(job_id):
     if int(row['admin_id'] or 0) != int(session['user_id']) and not session.get('is_admin'):
         return jsonify({'error': 'Not allowed'}), 403
     vps_id = row['vps_id']
+    credentials = {}
+    try:
+        raw_result = row['result'] if 'result' in row.keys() else ''
+        if raw_result:
+            credentials = json.loads(raw_result)
+    except Exception:
+        credentials = {}
     return jsonify({
         'id': row['id'],
         'status': row['status'],
@@ -19953,6 +20002,7 @@ def omega_vps_create_job(job_id):
         'error': row['error'] or '',
         'vps_id': vps_id,
         'url': url_for('vps_detail', vps_id=vps_id) if vps_id else '',
+        'credentials': credentials,
     })
 
 
@@ -20056,37 +20106,60 @@ except Exception:
 # ---------------------------------------------------------------------------
 _OMEGA_CREATE_UI = r"""
 <style id="omega-create-ui-style">
-#omega-create-progress{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(6,4,14,.74);backdrop-filter:blur(9px);opacity:0;pointer-events:none;transition:opacity .22s ease}
+#omega-create-progress{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 32%,rgba(88,28,135,.38),rgba(6,4,14,.88) 62%);backdrop-filter:blur(10px);opacity:0;pointer-events:none;transition:opacity .24s ease}
 #omega-create-progress.show{opacity:1;pointer-events:auto}
-#omega-create-progress .ocp-card{width:min(430px,92vw);padding:26px 24px 22px;border-radius:22px;text-align:center;color:#f5f2ff;background:linear-gradient(160deg,rgba(255,255,255,.08),rgba(255,255,255,.015));border:1px solid rgba(168,85,247,.38);box-shadow:0 34px 80px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.04) inset;transform:translateY(10px) scale(.98);transition:transform .28s cubic-bezier(.2,.9,.3,1.2)}
+#omega-create-progress .ocp-card{position:relative;width:min(460px,93vw);padding:30px 26px 24px;border-radius:26px;text-align:center;color:#f5f2ff;background:linear-gradient(165deg,rgba(38,24,68,.96),rgba(15,10,28,.98));border:1px solid rgba(168,85,247,.34);box-shadow:0 36px 90px rgba(0,0,0,.65),0 0 0 1px rgba(255,255,255,.05) inset,0 0 60px rgba(124,58,237,.22);transform:translateY(14px) scale(.97);transition:transform .32s cubic-bezier(.2,.9,.3,1.2);overflow:hidden}
 #omega-create-progress.show .ocp-card{transform:translateY(0) scale(1)}
-.ocp-ring{position:relative;width:84px;height:84px;margin:0 auto 16px}
-.ocp-ring span:first-child{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 0deg,#22d3ee,#a855f7,#f472b6,#22d3ee);-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 8px),#000 calc(100% - 7px));mask:radial-gradient(farthest-side,transparent calc(100% - 8px),#000 calc(100% - 7px));animation:ocp-spin 1s linear infinite;filter:drop-shadow(0 0 12px rgba(168,85,247,.5))}
-.ocp-ring span:nth-child(2){position:absolute;inset:-8px;border-radius:50%;border:1px dashed rgba(255,255,255,.18);animation:ocp-spin 6s linear infinite reverse}
-.ocp-ring span:nth-child(3){position:absolute;inset:-15px;border-radius:50%;border:1px solid transparent;border-top-color:rgba(34,211,238,.4);animation:ocp-spin 3.4s linear infinite}
-.ocp-ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:20px;filter:drop-shadow(0 0 14px rgba(34,211,238,.9));animation:ocp-pulse 1.3s ease-in-out infinite}
+#omega-create-progress .ocp-card::before{content:"";position:absolute;inset:-1px;border-radius:26px;padding:1px;background:linear-gradient(120deg,rgba(34,211,238,.75),rgba(168,85,247,.75),rgba(244,114,182,.6),rgba(34,211,238,.75));background-size:300% 300%;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;animation:ocp-border 6s linear infinite;pointer-events:none;opacity:.85}
+@keyframes ocp-border{to{background-position:300% 0}}
+.ocp-ring{position:relative;width:96px;height:96px;margin:0 auto 22px}
+.ocp-ring .ocp-halo{position:absolute;inset:-18px;border-radius:50%;background:radial-gradient(circle,rgba(168,85,247,.30),transparent 66%);filter:blur(6px);animation:ocp-breathe 2.8s ease-in-out infinite}
+.ocp-ring span{position:absolute;border-radius:50%}
+.ocp-ring .ocp-arc{inset:0;background:conic-gradient(from 0deg,#22d3ee,#a855f7,#f472b6,#22d3ee);-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));animation:ocp-spin 1.15s linear infinite;filter:drop-shadow(0 0 14px rgba(168,85,247,.55))}
+.ocp-ring .ocp-dash{inset:-10px;border:1px dashed rgba(255,255,255,.16);animation:ocp-spin 9s linear infinite reverse}
+.ocp-ring .ocp-halo-ring{inset:-17px;border:2px solid transparent;border-top-color:rgba(34,211,238,.55);border-right-color:rgba(244,114,182,.25);animation:ocp-spin 3.6s cubic-bezier(.5,.1,.4,.9) infinite}
+.ocp-ring .ocp-orbit{inset:0;animation:ocp-spin 2.4s linear infinite}
+.ocp-ring .ocp-orbit::after{content:"";position:absolute;top:-3px;left:50%;width:8px;height:8px;margin-left:-4px;border-radius:50%;background:#f9a8ff;box-shadow:0 0 14px 3px rgba(244,114,182,.85)}
+.ocp-ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:23px;filter:drop-shadow(0 0 16px rgba(34,211,238,.95));animation:ocp-pulse 1.4s ease-in-out infinite}
 @keyframes ocp-spin{to{transform:rotate(360deg)}}
-@keyframes ocp-pulse{0%,100%{transform:scale(.82);opacity:.7}50%{transform:scale(1);opacity:1}}
-#omega-create-progress h3{margin:0 0 6px;font-size:17px;letter-spacing:-.2px}
-#omega-create-progress .ocp-step{margin:0 0 14px;font-size:12.5px;color:#c9bde6;min-height:34px;line-height:1.45}
-.ocp-bar{height:7px;border-radius:99px;background:rgba(255,255,255,.09);overflow:hidden;margin-bottom:8px}
-.ocp-bar i{display:block;height:100%;width:4%;border-radius:99px;background:linear-gradient(90deg,#22d3ee,#a855f7,#f472b6);background-size:220% 100%;transition:width .6s ease;animation:ocp-flow 2.4s linear infinite}
-@keyframes ocp-flow{to{background-position:220% 0}}
-.ocp-pct{font-size:11px;color:#9d91bb;letter-spacing:.6px}
+@keyframes ocp-pulse{0%,100%{transform:scale(.85);opacity:.75}50%{transform:scale(1.05);opacity:1}}
+@keyframes ocp-breathe{0%,100%{opacity:.55;transform:scale(.95)}50%{opacity:1;transform:scale(1.06)}}
+#omega-create-progress h3{margin:0 0 8px;font-size:19px;font-weight:700;letter-spacing:-.3px}
+#omega-create-progress .ocp-step{margin:0 0 16px;font-size:12.5px;color:#c9bde6;min-height:36px;line-height:1.5}
+.ocp-bar{position:relative;height:9px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;margin-bottom:10px;box-shadow:0 0 0 1px rgba(255,255,255,.04) inset}
+.ocp-bar i{position:absolute;inset:0 auto 0 0;height:100%;width:4%;border-radius:99px;background:linear-gradient(90deg,#22d3ee,#a855f7,#f472b6);background-size:240% 100%;transition:width .7s cubic-bezier(.3,.8,.3,1);animation:ocp-flow 2.6s linear infinite;overflow:hidden}
+.ocp-bar i::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);animation:ocp-shimmer 1.8s ease-in-out infinite}
+@keyframes ocp-flow{to{background-position:240% 0}}
+@keyframes ocp-shimmer{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
+.ocp-meta{display:flex;justify-content:space-between;font-size:11px;color:#9d91bb;letter-spacing:.5px;margin-bottom:2px}
 .ocp-err{margin:12px 0 0;padding:10px 12px;border-radius:12px;background:rgba(255,100,124,.12);border:1px solid rgba(255,100,124,.4);color:#ffb3c1;font-size:12px;text-align:left;max-height:150px;overflow:auto;white-space:pre-wrap;display:none}
-.ocp-actions{display:none;gap:8px;margin-top:14px}
-.ocp-actions button{flex:1;padding:10px;border-radius:11px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#f5f2ff;font-weight:600;cursor:pointer}
-.ocp-actions button.primary{background:linear-gradient(135deg,#a855f7,#6d28d9);border-color:transparent}
-#omega-create-progress.done .ocp-ring span{animation:none;border-color:rgba(52,211,153,.55)}
-#omega-create-progress.done .ocp-ring b{color:#34d399}
+.ocp-creds{display:none;margin:14px 0 0;padding:12px;border-radius:16px;background:rgba(255,255,255,.05);border:1px solid rgba(168,85,247,.28);text-align:left;gap:7px;flex-direction:column}
+#omega-create-progress.done .ocp-creds{display:flex}
+.ocp-cred-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px}
+.ocp-cred-row span{color:#a99cc6;min-width:64px}
+.ocp-cred-row code{flex:1;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#f0e9ff;background:rgba(0,0,0,.32);padding:4px 8px;border-radius:8px;overflow-wrap:anywhere}
+.ocp-cred-row button{padding:4px 9px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.07);color:#e9d5ff;font-size:11px;cursor:pointer}
+.ocp-actions{display:none;gap:8px;margin-top:14px;flex-wrap:wrap}
+.ocp-actions button,.ocp-actions .ocp-link{flex:1;min-width:110px;display:inline-flex;align-items:center;justify-content:center;padding:11px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#f5f2ff;font-weight:600;font-size:13px;cursor:pointer;text-decoration:none}
+.ocp-actions button.primary,.ocp-actions .ocp-link.primary{background:linear-gradient(135deg,#a855f7,#6d28d9);border-color:transparent}
+#omega-create-progress.done .ocp-ring .ocp-arc{animation:none;background:conic-gradient(from 0deg,#34d399,#22d3ee,#34d399);filter:drop-shadow(0 0 16px rgba(52,211,153,.5))}
+#omega-create-progress.done .ocp-ring .ocp-dash,#omega-create-progress.done .ocp-ring .ocp-halo-ring,#omega-create-progress.done .ocp-ring .ocp-orbit{animation:none;opacity:.35}
+#omega-create-progress.done .ocp-ring b{color:#34d399;animation:none;transform:none}
+#omega-create-progress.done .ocp-bar i{background:linear-gradient(90deg,#34d399,#22d3ee);animation:none}
+#omega-create-progress.done .ocp-bar i::after{display:none}
 </style>
 <div id="omega-create-progress" role="status" aria-live="polite">
   <div class="ocp-card">
-    <div class="ocp-ring"><span></span><span></span><span></span><b>&#9889;</b></div>
+    <div class="ocp-ring">
+      <i class="ocp-halo"></i>
+      <span class="ocp-arc"></span><span class="ocp-dash"></span><span class="ocp-halo-ring"></span><span class="ocp-orbit"></span>
+      <b>&#9889;</b>
+    </div>
     <h3>Creating your VPS&hellip;</h3>
     <p class="ocp-step">Starting&hellip;</p>
     <div class="ocp-bar"><i></i></div>
-    <div class="ocp-pct">0%</div>
+    <div class="ocp-meta"><span class="ocp-pct">0%</span><span class="ocp-time">0s</span></div>
+    <div class="ocp-creds"></div>
     <div class="ocp-err"></div>
     <div class="ocp-actions"><button type="button" class="primary" data-act="retry">Try again</button><button type="button" data-act="close">Close</button></div>
   </div>
@@ -20105,6 +20178,10 @@ _OMEGA_CREATE_UI = r"""
   var pct = box.querySelector('.ocp-pct');
   var errBox = box.querySelector('.ocp-err');
   var actions = box.querySelector('.ocp-actions');
+  var credsBox = box.querySelector('.ocp-creds');
+  var timeEl = box.querySelector('.ocp-time');
+  var bolt = box.querySelector('.ocp-ring b');
+  var defaultActions = actions.innerHTML;
   var timer = null;
   var started = 0;
   var lastProgress = -1;
@@ -20112,6 +20189,48 @@ _OMEGA_CREATE_UI = r"""
   // would fail again; the retry button sends the user back to the type selector.
   var TYPE_BLOCKED = /unavailable on this node|KVM virtual machines cannot start|Use the LXC type|does not support KVM|KVM acceleration is not available|Non-KVM VMs need/i;
   var stalled = 0;
+  function ocpCopy(text, button){
+    var done = function(){
+      if (!button) return;
+      var old = button.textContent;
+      button.textContent = 'Copied';
+      setTimeout(function(){ button.textContent = old; }, 1200);
+    };
+    var fallback = function(){
+      var area = document.createElement('textarea');
+      area.value = String(text || '');
+      area.setAttribute('readonly', 'readonly');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      try { document.execCommand('copy'); } catch (err) {}
+      document.body.removeChild(area);
+      done();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(String(text || '')).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+  function addCredRow(label, value){
+    if (!value) return;
+    var row = document.createElement('div');
+    row.className = 'ocp-cred-row';
+    var key = document.createElement('span');
+    key.textContent = label;
+    var code = document.createElement('code');
+    code.textContent = value;
+    var copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = 'Copy';
+    copy.addEventListener('click', function(){ ocpCopy(value, copy); });
+    row.appendChild(key);
+    row.appendChild(code);
+    row.appendChild(copy);
+    credsBox.appendChild(row);
+  }
   function reset(){
     title.textContent = 'Creating your VPS\u2026';
     step.textContent = 'Starting\u2026';
@@ -20119,11 +20238,11 @@ _OMEGA_CREATE_UI = r"""
     pct.textContent = '0%';
     errBox.style.display = 'none';
     errBox.textContent = '';
+    actions.innerHTML = defaultActions;
     actions.style.display = 'none';
-    var retryReset = box.querySelector('[data-act="retry"]');
-    if (retryReset) retryReset.style.display = '';
-    var closeReset = box.querySelector('[data-act="close"]');
-    if (closeReset) closeReset.textContent = 'Close';
+    credsBox.innerHTML = '';
+    if (bolt) bolt.innerHTML = '&#9889;';
+    if (timeEl) timeEl.textContent = '0s';
     lastProgress = -1;
     stalled = 0;
     box.classList.remove('done');
@@ -20138,10 +20257,38 @@ _OMEGA_CREATE_UI = r"""
     if (job.status === 'done') {
       box.classList.add('done');
       title.textContent = 'VPS ready \ud83c\udf89';
-      step.textContent = 'Opening the VPS page\u2026';
+      step.textContent = 'Connect with Termius using these details, or open the browser terminal.';
       bar.style.width = '100%';
       pct.textContent = '100%';
-      setTimeout(function(){ window.location.href = job.url || '/admin'; }, 900);
+      if (bolt) bolt.innerHTML = '&#10003;';
+      var creds = job.credentials || {};
+      credsBox.innerHTML = '';
+      addCredRow('Host', creds.ssh_host || '');
+      addCredRow('Port', creds.ssh_port || '');
+      addCredRow('User', creds.ssh_user || 'root');
+      addCredRow('Password', creds.ssh_password || '');
+      addCredRow('Command', creds.ssh_command || '');
+      actions.innerHTML = '';
+      actions.style.display = 'flex';
+      if (creds.sshx_link) {
+        var sshxLink = document.createElement('a');
+        sshxLink.className = 'ocp-link primary';
+        sshxLink.href = creds.sshx_link;
+        sshxLink.target = '_blank';
+        sshxLink.rel = 'noopener';
+        sshxLink.textContent = 'Open SSHX';
+        actions.appendChild(sshxLink);
+      }
+      var vpsLink = document.createElement('a');
+      vpsLink.className = 'ocp-link' + (creds.sshx_link ? '' : ' primary');
+      vpsLink.href = job.url || '/dashboard';
+      vpsLink.textContent = 'VPS page';
+      actions.appendChild(vpsLink);
+      var doneClose = document.createElement('button');
+      doneClose.type = 'button';
+      doneClose.setAttribute('data-act', 'close');
+      doneClose.textContent = 'Close';
+      actions.appendChild(doneClose);
       return;
     }
     if (job.status === 'error') {
@@ -20156,6 +20303,9 @@ _OMEGA_CREATE_UI = r"""
       return;
     }
     var elapsed = Math.round((Date.now() - started) / 1000);
+    if (timeEl) {
+      timeEl.textContent = Math.floor(elapsed / 60) + 'm ' + (elapsed % 60) + 's';
+    }
     if (job.progress === lastProgress) { stalled += 1300; } else { stalled = 0; lastProgress = job.progress; }
     var suffix = ' \u00b7 ' + Math.floor(elapsed / 60) + 'm ' + (elapsed % 60) + 's';
     if (stalled > 90000) {
