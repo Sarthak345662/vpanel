@@ -3422,7 +3422,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                         <option value="kvm"{{ ' disabled' if not kvm_ok else '' }}>KVM VM (KVM ON){{ '' if kvm_ok else ' — unavailable on this node' }}</option>
                         <option value="nonkvm">Non-KVM VM (KVM OFF)</option>
                     </select>
-                    <p class="text-dim" style="font-size:10px;margin-top:4px;">KVM needs /dev/kvm on the node. A host without hardware virtualisation (for example a VPS running inside another VM) can only do LXC or Non-KVM, which runs on QEMU software emulation.</p>
+                    <p class="text-dim" style="font-size:10px;margin-top:4px;">KVM needs a usable /dev/kvm on the node. A host without hardware virtualisation (for example a VPS running inside another VM) can only do LXC or Non-KVM, which runs on QEMU software emulation — the panel switches to Non-KVM automatically instead of failing the create.</p>
                     <label class="check" style="margin-top:8px;display:flex;align-items:center;gap:8px;font-size:12px;">
                         <input type="checkbox" name="nesting" value="1"> Nesting ON (Docker / nested VMs)
                     </label>
@@ -15114,6 +15114,20 @@ def _create_vps_for_user(user, data):
                         name, image, vps_type, nesting, cpu_cores, ram_mb, disk_gb
                     )
                     container_id = instance_info.get("name") or name
+                    if instance_info.get("fallback_from"):
+                        # /dev/kvm exists on this node but QEMU cannot use it (a
+                        # VPS running inside another VM), so the backend built
+                        # the server with software emulation instead of failing.
+                        app.logger.warning(
+                            "KVM unusable on %s (%s); created %s as Non-KVM",
+                            node["name"], instance_info.get("fallback_reason"), name)
+                        add_log("warning", f"{name}: KVM is unusable on {node['name']} "
+                                           f"({instance_info.get('fallback_reason') or 'no hardware virtualisation'}); "
+                                           f"created a Non-KVM (software emulation) VPS instead", "vps")
+                        vps_type = "nonkvm"
+                        _omega_report(data, 34, "KVM is not usable on this node — continuing "
+                                      "with a Non-KVM (software emulation) VPS…",
+                                      vps_type=vps_type)
             else:
                 payload = {"name": name, "image": image, "ram": ram, "cpu": cpu, "disk": disk,
                            "vps_type": vps_type, "nesting": bool(nesting)}
@@ -15126,6 +15140,15 @@ def _create_vps_for_user(user, data):
                 if status not in (200, 201) or result.get("error"):
                     raise RuntimeError(result.get("error", "Remote node create failed"))
                 container_id = result["container_id"]
+                remote_type = str(result.get("vps_type") or "").strip().lower()
+                if remote_type in ("lxc", "kvm", "nonkvm") and remote_type != vps_type:
+                    # The node fell back because its own KVM is unusable.
+                    add_log("warning", f"{name}: node {node['name']} created a {remote_type} "
+                                       f"VPS instead of {vps_type} (KVM is unusable there)", "vps")
+                    vps_type = remote_type
+                    _omega_report(data, 34, "KVM is not usable on this node — continuing "
+                                  "with a Non-KVM (software emulation) VPS…",
+                                  vps_type=vps_type)
                 if vps_type == "nonkvm":
                     # The node prepares the QEMU guest and returns its SSH details.
                     instance_info = result

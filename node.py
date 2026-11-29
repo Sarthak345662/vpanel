@@ -15,6 +15,7 @@ import json
 import secrets
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -728,6 +729,81 @@ def list_containers():
     return jsonify({'containers': result})
 
 
+_KVM_ERROR_HINTS = ('failed to run feature checks', 'is not supported on this server',
+                    'kvm support is missing', 'kvm not available', 'failed to initialize kvm')
+
+
+def _kvm_error_text(message):
+    lowered = str(message or '').lower()
+    return any(hint in lowered for hint in _KVM_ERROR_HINTS)
+
+
+def _local_kvm_status():
+    """True when this node can really start a KVM guest.
+
+    /dev/kvm may exist on a node that is itself a guest without nested
+    virtualisation; QEMU then refuses to start, which Incus reports as
+    "QEMU failed to run feature checks". Booting a paused QEMU VM and telling
+    it to quit is the only honest test.
+    """
+    if not os.path.exists('/dev/kvm'):
+        return False, '/dev/kvm is missing'
+    qemu = shutil.which('qemu-system-x86_64') or shutil.which('qemu-system-x86')
+    if not qemu:
+        return False, 'qemu-system-x86_64 is not installed'
+    cmd = [qemu, '-machine', 'q35,accel=kvm', '-display', 'none', '-nodefaults',
+           '-m', '64', '-S', '-monitor', 'stdio', '-serial', 'none', '-no-reboot']
+    try:
+        proc = subprocess.run(cmd, input='quit\n', stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return False, 'QEMU did not answer the KVM test in time'
+    except OSError as exc:
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, ''
+    lines = [line.strip() for line in (proc.stdout or '').splitlines() if line.strip()]
+    return False, (lines[-1] if lines else 'QEMU could not start with KVM')[:300]
+
+
+def _node_create_nonkvm(name, image, ram, cpu, disk, nesting, fallback_from=''):
+    """Create a software-emulated (QEMU TCG) guest on this node."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'vizion-nonkvm.sh')
+    if not os.path.isfile(script):
+        return {'error': 'Non-KVM helper script is missing on this node'}, 500
+    try:
+        ram_mb = max(256, parse_ram_to_bytes(ram) // (1024 * 1024)) if ram else 2048
+    except Exception:
+        ram_mb = 2048
+    try:
+        disk_gb = str(int(float(str(disk).replace('GB', '').replace('gb', '').strip())))
+    except Exception:
+        disk_gb = '20'
+    proc = subprocess.run(
+        ['bash', script, 'create', '--name', name, '--alias', str(image),
+         '--cpu', str(parse_cpu_count(cpu) if cpu else 2), '--ram-mb', str(ram_mb),
+         '--disk-gb', disk_gb, '--nesting', 'on' if nesting else 'off'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=2400
+    )
+    output = proc.stdout or ''
+    if proc.returncode != 0:
+        return {'error': output[-900:] or 'Non-KVM creation failed'}, 500
+    info = {}
+    for line in output.splitlines():
+        if '=' in line:
+            key, _, value = line.partition('=')
+            info[key.strip()] = value.strip()
+    _open_firewall_port(info.get('OMEGA_SSH_PORT', ''))
+    payload = {'status': 'ok', 'container_id': name, 'name': name,
+               'vps_type': 'nonkvm', 'nesting': nesting,
+               'ssh_port': info.get('OMEGA_SSH_PORT', ''),
+               'ssh_password': info.get('OMEGA_SSH_PASSWORD', '')}
+    if fallback_from:
+        payload['fallback_from'] = fallback_from
+        payload['fallback_reason'] = 'KVM is not usable on this node'
+    return payload, 200
+
+
 @app.route('/api/container/create', methods=['POST'])
 @require_api_key
 def create_container():
@@ -747,40 +823,18 @@ def create_container():
     if not name:
         return jsonify({'error': 'Name is required'}), 400
 
-    if vps_type == 'kvm' and not os.path.exists('/dev/kvm'):
-        return jsonify({'error': 'KVM is not available on this node (/dev/kvm missing)'}), 400
+    fallback_from = ''
+    if vps_type == 'kvm':
+        kvm_ok, kvm_detail = _local_kvm_status()
+        if not kvm_ok:
+            # No usable KVM here (a node inside another VM): build the server
+            # with software emulation instead of failing the request.
+            fallback_from, vps_type = 'kvm', 'nonkvm'
 
     if vps_type == 'nonkvm':
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'vizion-nonkvm.sh')
-        if not os.path.isfile(script):
-            return jsonify({'error': 'Non-KVM helper script is missing on this node'}), 500
-        try:
-            ram_mb = max(256, parse_ram_to_bytes(ram) // (1024 * 1024)) if ram else 2048
-        except Exception:
-            ram_mb = 2048
-        try:
-            disk_gb = str(int(float(str(disk).replace('GB', '').replace('gb', '').strip())))
-        except Exception:
-            disk_gb = '20'
-        proc = subprocess.run(
-            ['bash', script, 'create', '--name', name, '--alias', str(image),
-             '--cpu', str(parse_cpu_count(cpu) if cpu else 2), '--ram-mb', str(ram_mb),
-             '--disk-gb', disk_gb, '--nesting', 'on' if nesting else 'off'],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=2400
-        )
-        output = proc.stdout or ''
-        if proc.returncode != 0:
-            return jsonify({'error': output[-900:] or 'Non-KVM creation failed'}), 500
-        info = {}
-        for line in output.splitlines():
-            if '=' in line:
-                key, _, value = line.partition('=')
-                info[key.strip()] = value.strip()
-        _open_firewall_port(info.get('OMEGA_SSH_PORT', ''))
-        return jsonify({'status': 'ok', 'container_id': name, 'name': name,
-                        'vps_type': 'nonkvm', 'nesting': nesting,
-                        'ssh_port': info.get('OMEGA_SSH_PORT', ''),
-                        'ssh_password': info.get('OMEGA_SSH_PASSWORD', '')})
+        payload, status = _node_create_nonkvm(name, image, ram, cpu, disk, nesting,
+                                              fallback_from)
+        return jsonify(payload), status
 
     try:
         # Remove any stale instance with the same name
@@ -835,6 +889,12 @@ def create_container():
             # public remote and clean up anything left behind first.
             _lxd_request('DELETE', f'/1.0/instances/{name}?force=1')
         else:
+            if vps_type == 'kvm' and _kvm_error_text(str(create_error)):
+                # Incus refused the VM even though the probe passed; fall back
+                # to software emulation instead of failing the create.
+                payload, status = _node_create_nonkvm(name, image, ram, cpu, disk,
+                                                      nesting, 'kvm')
+                return jsonify(payload), status
             return jsonify({'error': f'Create operation failed: {create_error}'}), 500
 
         return jsonify({'status': 'ok', 'container_id': name, 'name': name})

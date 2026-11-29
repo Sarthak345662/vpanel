@@ -102,10 +102,76 @@ def looks_like_download_failure(output: str) -> bool:
     return any(hint in lowered for hint in _DOWNLOAD_HINTS)
 
 
+def kvm_unsupported_error(output: str) -> bool:
+    """True when QEMU/Incus refused to start a VM because KVM is unusable."""
+    lowered = str(output or "").lower()
+    return any(hint in lowered for hint in _KVM_UNSUPPORTED_HINTS)
+
+
+_KVM_PROBE_CACHE: dict = {"at": 0.0, "ok": False, "detail": ""}
+_KVM_PROBE_TTL = float(os.environ.get("VIZION_KVM_PROBE_TTL", "120"))
+_KVM_UNSUPPORTED_HINTS = (
+    "failed to run feature checks",
+    "is not supported on this server",
+    "kvm support is missing",
+    "kvm not available",
+    "no kvm",
+    "failed to initialize kvm",
+    "could not initialize kvm",
+    "kvm is not supported",
+)
+
+
+def kvm_status(force: bool = False) -> dict:
+    """Really try to start a paused QEMU/KVM guest and report what happened.
+
+    ``/dev/kvm`` can exist and still be unusable: a node that is itself a guest
+    of another hypervisor without nested virtualisation has the device, but
+    QEMU cannot initialise the accelerator. Incus then reports ``QEMU failed to
+    run feature checks`` and the create fails, so checking the file alone is not
+    enough. The probe asks QEMU to boot a paused VM and quit; a zero exit means
+    KVM is really usable. The result is cached briefly because the panel asks
+    for capabilities on many pages.
+    """
+    now = time.time()
+    if not force and _KVM_PROBE_CACHE["at"] and now - _KVM_PROBE_CACHE["at"] < _KVM_PROBE_TTL:
+        return dict(_KVM_PROBE_CACHE)
+    result = {"at": now, "ok": False, "detail": ""}
+    if not os.path.exists("/dev/kvm"):
+        result["detail"] = "/dev/kvm is missing"
+    elif not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        result["detail"] = "/dev/kvm is not readable and writable by this service"
+    else:
+        qemu = shutil.which("qemu-system-x86_64") or shutil.which("qemu-system-x86")
+        if not qemu:
+            result["detail"] = "qemu-system-x86_64 is not installed"
+        else:
+            probe = [qemu, "-machine", "q35,accel=kvm", "-display", "none",
+                     "-nodefaults", "-m", "64", "-S", "-monitor", "stdio",
+                     "-serial", "none", "-no-reboot"]
+            try:
+                proc = subprocess.run(probe, input="quit\n", stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                result["detail"] = "QEMU did not answer the KVM test in time"
+            except OSError as exc:
+                result["detail"] = "could not run qemu: %s" % exc
+            else:
+                if proc.returncode == 0:
+                    result["ok"] = True
+                else:
+                    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                    result["detail"] = (lines[-1] if lines else
+                                        "QEMU could not start with KVM")[:300]
+    _KVM_PROBE_CACHE.update(result)
+    return dict(result)
+
+
 def capabilities() -> dict:
     """What this host can actually create right now."""
     binary = cli()
     kvm_device = os.path.exists("/dev/kvm")
+    kvm_probe = kvm_status()
     qemu = shutil.which("qemu-system-x86_64") or shutil.which("qemu-system-x86")
     cloud_localds = shutil.which("cloud-localds")
     qemu_img = shutil.which("qemu-img")
@@ -120,15 +186,17 @@ def capabilities() -> dict:
         "incus_binary": binary or "",
         "incus_version": incus_version,
         "kvm_device": kvm_device,
+        "kvm_usable": bool(kvm_probe["ok"]),
+        "kvm_detail": kvm_probe["detail"],
         "qemu": qemu or "",
         "qemu_img": qemu_img or "",
         "cloud_localds": cloud_localds or "",
         "lxc": bool(binary),
-        "kvm": bool(binary and kvm_device),
+        "kvm": bool(binary and kvm_probe["ok"]),
         "nonkvm": bool(binary and nonkvm_ok),
         "types": {
             "lxc": bool(binary),
-            "kvm": bool(binary and kvm_device),
+            "kvm": bool(binary and kvm_probe["ok"]),
             "nonkvm": bool(binary and nonkvm_ok),
         },
     }
@@ -140,9 +208,11 @@ def require_supported(vps_type: str) -> dict:
     if not caps["incus"]:
         raise VpsTypeError("Incus/LXD is not installed on this node. Run setup.sh first.")
     if vps_type == "kvm" and not caps["kvm"]:
+        reason = caps.get("kvm_detail") or "/dev/kvm is not available"
         raise VpsTypeError(
-            "/dev/kvm is not available on this node, so KVM virtual machines cannot start here. "
-            "Use the LXC type, the Non-KVM (QEMU TCG) type, or enable nested hardware virtualisation."
+            "This node cannot run KVM virtual machines (" + reason + "). A VPS that runs "
+            "inside another VM usually has no nested hardware virtualisation. Use the LXC "
+            "or Non-KVM (QEMU TCG) type; the panel also falls back to Non-KVM automatically."
         )
     if vps_type == "nonkvm" and not caps["nonkvm"]:
         missing = [name for name, key in (("qemu-system-x86_64", "qemu"),
@@ -392,31 +462,59 @@ def status(name: str, vps_type: str = DEFAULT_TYPE) -> dict:
             "ssh_port": "", "password": "", "raw": output[-600:]}
 
 
+def _create_nonkvm_instance(name: str, image_alias: str, nesting: bool, vcpus: int,
+                            memory_mb: int, disk_gb: int, image_path: str = "",
+                            fallback_from: str = "") -> dict:
+    """Build a software-emulated (QEMU TCG) guest with scripts/vizion-nonkvm.sh."""
+    require_supported("nonkvm")
+    args = ["create", "--name", name, "--alias", str(image_alias or "ubuntu-22.04"),
+            "--cpu", str(int(vcpus)), "--ram-mb", str(int(memory_mb)),
+            "--disk-gb", str(int(disk_gb)), "--nesting", ("on" if nesting else "off")]
+    if image_path:
+        args += ["--base-image", image_path]
+    code, output = _run_nonkvm(args, timeout=2400)
+    if code != 0:
+        detail = error_summary(output) or output[-1200:]
+        raise VpsTypeError(f"Non-KVM VM creation failed: {detail}")
+    info = parse_output(output)
+    result = {"name": name, "vps_type": "nonkvm", "nesting": bool(nesting),
+              "ssh_host": info.get("OMEGA_SSH_HOST", "127.0.0.1"),
+              "ssh_port": info.get("OMEGA_SSH_PORT", ""),
+              "ssh_user": "root",
+              "ssh_password": info.get("OMEGA_SSH_PASSWORD", ""),
+              "raw": output[-2000:]}
+    if fallback_from:
+        result["fallback_from"] = fallback_from
+    return result
+
+
 def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
                     nesting: bool = False, vcpus: int = 2, memory_mb: int = 2048,
                     disk_gb: int = 20, image_path: str = "") -> dict:
     """Create an instance and return {'name', 'vps_type', 'nesting', ...}."""
     vps_type = normalise_type(vps_type)
+    if vps_type == "kvm" and not kvm_status()["ok"]:
+        # /dev/kvm can exist and still be unusable: a node that is itself a guest
+        # without nested virtualisation has the device, but Incus refuses every
+        # VM with "QEMU failed to run feature checks". Do not waste the create on
+        # a launch that cannot work - build the same server with software
+        # emulation instead and let the panel record what was really used.
+        caps = capabilities()
+        if not caps["incus"]:
+            raise VpsTypeError("Incus/LXD is not installed on this node. Run setup.sh first.")
+        if caps["nonkvm"]:
+            result = _create_nonkvm_instance(name, image_alias, nesting, vcpus,
+                                             memory_mb, disk_gb, image_path,
+                                             fallback_from="kvm")
+            result["fallback_reason"] = caps.get("kvm_detail", "")
+            return result
+        require_supported("kvm")
     require_supported(vps_type)
     nesting_value = "true" if nesting else "false"
 
     if vps_type == "nonkvm":
-        args = ["create", "--name", name, "--alias", str(image_alias or "ubuntu-22.04"),
-                "--cpu", str(int(vcpus)), "--ram-mb", str(int(memory_mb)),
-                "--disk-gb", str(int(disk_gb)), "--nesting", ("on" if nesting else "off")]
-        if image_path:
-            args += ["--base-image", image_path]
-        code, output = _run_nonkvm(args, timeout=2400)
-        if code != 0:
-            detail = error_summary(output) or output[-1200:]
-            raise VpsTypeError(f"Non-KVM VM creation failed: {detail}")
-        info = parse_output(output)
-        ssh_password = info.get("OMEGA_SSH_PASSWORD", "")
-        return {"name": name, "vps_type": vps_type, "nesting": bool(nesting),
-                "ssh_host": info.get("OMEGA_SSH_HOST", "127.0.0.1"),
-                "ssh_port": info.get("OMEGA_SSH_PORT", ""),
-                "ssh_user": "root", "ssh_password": ssh_password,
-                "raw": output[-2000:]}
+        return _create_nonkvm_instance(name, image_alias, nesting, vcpus, memory_mb,
+                                       disk_gb, image_path)
 
     binary = cli()
     if not binary:
@@ -488,9 +586,16 @@ def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
     if code != 0:
         # A failed launch can leave a half-created instance behind.
         _run([binary, "delete", name, "--force"], timeout=60)
-        if vps_type == "kvm" and ("kvm support is missing" in lowered
-                                  or "kvm not available" in lowered
-                                  or "no kvm" in lowered):
+        if vps_type == "kvm" and kvm_unsupported_error(output):
+            # Incus's own feature check can refuse KVM even when the direct QEMU
+            # probe passed (older Incus, cgroup or AppArmor limits). Fall back to
+            # software emulation rather than failing the whole create.
+            if capabilities()["nonkvm"]:
+                result = _create_nonkvm_instance(name, image_alias, nesting, vcpus,
+                                                 memory_mb, disk_gb, image_path,
+                                                 fallback_from="kvm")
+                result["fallback_reason"] = error_summary(output)[:300]
+                return result
             raise VpsTypeError(
                 "This host cannot run KVM virtual machines: /dev/kvm exists but the CPU "
                 "does not provide usable hardware virtualisation (common inside another "

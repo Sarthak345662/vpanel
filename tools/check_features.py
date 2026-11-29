@@ -1069,6 +1069,28 @@ for old, new in (("omega.sh", "vizion.sh"), ("scripts/omega-nonkvm.sh", "scripts
                 stale.append(os.path.relpath(path, REPO_ROOT))
     check(f"nothing still points at {old}", not stale, str(stale[:4]))
 
+# --- Section 21: real KVM probe + Non-KVM fallback on hosts without usable KVM ---
+check("vps_types really probes KVM with QEMU",
+      "def kvm_status" in vps_types_src and "failed to run feature checks" in vps_types_src
+      and '"kvm_usable"' in vps_types_src and "q35,accel=kvm" in vps_types_src)
+check("kvm capability uses the probe instead of the device file alone",
+      'if vps_type == "kvm" and not kvm_status()["ok"]' in vps_types_src)
+check("non-KVM creation lives in one reusable helper",
+      "def _create_nonkvm_instance" in vps_types_src
+      and 'return _create_nonkvm_instance(name, image_alias, nesting, vcpus, memory_mb,' in vps_types_src)
+check("unusable KVM falls back to a Non-KVM guest",
+      'fallback_from="kvm"' in vps_types_src
+      and 'result["fallback_reason"] = caps.get("kvm_detail", "")' in vps_types_src)
+check("a refused KVM launch also falls back",
+      "kvm_unsupported_error(output)" in vps_types_src
+      and 'result["fallback_reason"] = error_summary(output)[:300]' in vps_types_src)
+check("panel records the backend that was really created",
+      'if instance_info.get("fallback_from"):' in app_src and "vps_type = remote_type" in app_src)
+check("node probes KVM and falls back too",
+      "def _local_kvm_status" in node_src and "def _node_create_nonkvm" in node_src
+      and "fallback_from, vps_type = 'kvm', 'nonkvm'" in node_src
+      and "_kvm_error_text(str(create_error))" in node_src)
+
 print()
 if failures:
     print("FAILURES:", len(failures))
