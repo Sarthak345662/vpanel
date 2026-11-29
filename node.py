@@ -391,6 +391,184 @@ def is_nonkvm(name):
     return os.path.isfile(os.path.join(nonkvm_state_dir(name), 'state.env'))
 
 
+def nonkvm_env(name):
+    """Values from the Non-KVM state file (PORT, SSH_PASSWORD, ...)."""
+    env = {}
+    try:
+        with open(os.path.join(nonkvm_state_dir(name), 'state.env')) as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                env[key.strip()] = value.strip()
+    except Exception:
+        pass
+    return env
+
+
+def _open_firewall_port(port):
+    """Open a forwarded SSH port on nodes that run ufw."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return
+    if not port:
+        return
+    try:
+        status = subprocess.run(['ufw', 'status'], capture_output=True, text=True, timeout=10)
+        if 'Status: active' not in (status.stdout or ''):
+            return
+        subprocess.run(['ufw', 'allow', '%d/tcp' % port], capture_output=True, timeout=15)
+    except Exception:
+        pass
+
+
+def _port_open(port, timeout=1.5):
+    import socket
+    try:
+        probe = socket.create_connection(('127.0.0.1', int(port)), timeout=timeout)
+        probe.close()
+        return True
+    except OSError:
+        return False
+
+
+def _free_tcp_port(start=22000, end=22999):
+    import socket
+    for port in range(start, end + 1):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(('0.0.0.0', port))
+            return port
+        except OSError:
+            continue
+        finally:
+            probe.close()
+    return 0
+
+
+def _existing_ssh_proxy_port(name):
+    """Port of an SSH proxy device this container already has, or 0."""
+    code, resp = _lxd_request('GET', f'/1.0/instances/{name}')
+    if code != 200 or not isinstance(resp, dict):
+        return 0
+    devices = (resp.get('metadata') or {}).get('devices') or {}
+    for key, dev in devices.items():
+        if not str(key).startswith('ssh-') or (dev or {}).get('type') != 'proxy':
+            continue
+        match = re.search(r':(\d+)\s*$', str((dev or {}).get('listen') or ''))
+        if match:
+            return int(match.group(1))
+    return 0
+
+
+def _add_ssh_proxy_device(name, port):
+    """Forward 0.0.0.0:<port> on this node to the container's sshd."""
+    code, resp = _lxd_request('GET', f'/1.0/instances/{name}')
+    if code != 200 or not isinstance(resp, dict):
+        return False
+    devices = dict((resp.get('metadata') or {}).get('devices') or {})
+    devices['ssh-%d' % port] = {
+        'type': 'proxy',
+        'listen': 'tcp:0.0.0.0:%d' % port,
+        'connect': 'tcp:127.0.0.1:22',
+    }
+    code, _resp = _lxd_request('PATCH', f'/1.0/instances/{name}', data={'devices': devices})
+    return code in (200, 202)
+
+
+def lxc_container_ipv4(name):
+    code, resp = _lxd_request('GET', f'/1.0/instances/{name}/state')
+    if code != 200 or not isinstance(resp, dict):
+        return ''
+    network = (resp.get('metadata') or {}).get('network') or {}
+    for iface in network.values():
+        for addr in (iface or {}).get('addresses') or []:
+            if addr.get('family') == 'inet' and addr.get('scope') == 'global':
+                return str(addr.get('address') or '')
+    return ''
+
+
+def lxc_enable_ssh(name, timeout=180):
+    """Make sure sshd is installed, running and accepts root passwords."""
+    script = (
+        "export DEBIAN_FRONTEND=noninteractive; "
+        "if ! command -v sshd >/dev/null 2>&1; then "
+        "(apt-get update -qq && apt-get install -y -qq openssh-server) >/dev/null 2>&1 || "
+        "apk add --no-cache openssh >/dev/null 2>&1 || "
+        "dnf install -y openssh-server >/dev/null 2>&1 || true; fi; "
+        "mkdir -p /etc/ssh; "
+        "sed -i 's/^#\\{0,1\\}PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
+        "grep -q '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null || "
+        "echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config; "
+        "grep -q '^PasswordAuthentication' /etc/ssh/sshd_config 2>/dev/null || "
+        "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; "
+        "ssh-keygen -A >/dev/null 2>&1 || true; "
+        "systemctl enable --now ssh >/dev/null 2>&1 || "
+        "systemctl enable --now sshd >/dev/null 2>&1 || "
+        "systemctl restart ssh >/dev/null 2>&1 || "
+        "systemctl restart sshd >/dev/null 2>&1 || "
+        "service ssh restart >/dev/null 2>&1 || "
+        "service sshd restart >/dev/null 2>&1 || "
+        "rc-service sshd restart >/dev/null 2>&1 || /usr/sbin/sshd 2>/dev/null || true; "
+        "if command -v ss >/dev/null 2>&1; then ss -ltn 2>/dev/null | grep -q ':22 ' && exit 0; fi; "
+        "pgrep -x sshd >/dev/null 2>&1"
+    )
+    code, _out = lxc_attach(name, script, timeout=timeout)
+    return code == 0
+
+
+def lxc_set_root_password(name, password, timeout=150):
+    """Set root's password once the guest can actually run chpasswd."""
+    entry = shlex.quote('root:' + str(password))
+    script = ("i=0; while [ $i -lt 30 ]; do "
+              "if command -v chpasswd >/dev/null 2>&1; then "
+              "printf '%s\\n' " + entry + " | chpasswd && exit 0; fi; "
+              "i=$((i+1)); sleep 2; done; exit 1")
+    code, _out = lxc_attach(name, script, timeout=timeout)
+    if code == 0:
+        return True
+    fallback = ("printf '%s\\n%s\\n' " + shlex.quote(str(password)) + " "
+                + shlex.quote(str(password)) + " | passwd root")
+    code, _out = lxc_attach(name, fallback, timeout=60)
+    return code == 0
+
+
+def ensure_lxc_ssh_access(name):
+    """Return a node port that forwards to this container's sshd."""
+    port = _existing_ssh_proxy_port(name)
+    if port and _port_open(port):
+        return port
+    try:
+        lxc_fix_networking(name)
+    except Exception:
+        pass
+    lxc_enable_ssh(name)
+    if not port:
+        port = _free_tcp_port()
+    if not port:
+        return 0
+    if not _add_ssh_proxy_device(name, port):
+        # Older daemons refuse proxy devices; fall back to a socat listener.
+        container_ip = lxc_container_ipv4(name)
+        if not container_ip:
+            return 0
+        try:
+            subprocess.Popen(
+                ['socat', 'TCP-LISTEN:%d,fork,reuseaddr' % port, 'TCP:%s:22' % container_ip],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except Exception:
+            return 0
+    for _ in range(10):
+        if _port_open(port):
+            return port
+        time.sleep(0.5)
+    return 0
+
+
 def nonkvm_action(name, action, extra=None, timeout=300):
     """Run the shared QEMU TCG helper for a non-KVM instance on this node."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'omega-nonkvm.sh')
@@ -943,6 +1121,54 @@ def regen_ssh(container_id):
         if match:
             return jsonify({'status': 'ok', 'ssh_command': match.group(0), 'method': 'sshx'})
         return jsonify({'error': 'sshx failed to start'}), 500
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/container/<container_id>/ssh-access', methods=['POST'])
+@require_api_key
+def container_ssh_access(container_id):
+    """Expose this instance over plain SSH and return Termius-ready details."""
+    data = request.get_json(silent=True) or {}
+    vps_type = str(data.get('vps_type') or '').strip().lower()
+    password = str(data.get('password') or '').strip()
+    try:
+        if vps_type == 'nonkvm' or is_nonkvm(container_id):
+            env = nonkvm_env(container_id)
+            try:
+                port = int(env.get('PORT') or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if not port:
+                return jsonify({'error': 'This Non-KVM VPS has no SSH port yet; start it once and retry'}), 400
+            password = password or env.get('SSH_PASSWORD') or ''
+            _open_firewall_port(port)
+            return jsonify({'status': 'ok', 'vps_type': 'nonkvm',
+                            'ssh_port': port, 'password': password})
+
+        if vps_type == 'kvm':
+            return jsonify({'error': 'KVM guests do not run the panel agent, so plain SSH cannot '
+                                     'be prepared automatically. Use the SSHX browser terminal.'}), 400
+
+        state = str(lxc_status(container_id) or '').lower()
+        if state == 'not_found':
+            return jsonify({'error': 'Container not found'}), 404
+        if state != 'running':
+            _lxd_request('PUT', f'/1.0/instances/{container_id}/state?wait=600',
+                         data={'action': 'start'})
+            lxc_fix_networking(container_id)
+            time.sleep(2)
+
+        password = password or secrets.token_urlsafe(16)
+        if not lxc_set_root_password(container_id, password):
+            return jsonify({'error': 'Could not set the root password inside the container'}), 500
+        port = ensure_lxc_ssh_access(container_id)
+        if not port:
+            return jsonify({'error': 'The container is running but its SSH port could not be '
+                                     'exposed on this node'}), 500
+        _open_firewall_port(port)
+        return jsonify({'status': 'ok', 'vps_type': 'lxc',
+                        'ssh_port': port, 'password': password})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

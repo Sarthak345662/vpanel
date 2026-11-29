@@ -785,6 +785,129 @@ check("a failed create job keeps its real progress instead of 100%",
       bool(job_row) and int(job_row["progress"] or 0) < 100,
       job_row["progress"] if job_row else "no row")
 
+print("SECTION 18", flush=True)
+
+# Direct SSH (Termius) access: host, port and root password must survive the
+# create flow and the SSHX link refresh, for local and remote nodes alike.
+conn = panel.get_db()
+vps_columns = {row[1] for row in conn.execute("PRAGMA table_info(vps)").fetchall()}
+conn.close()
+check("vps table stores the direct SSH endpoint",
+      {"ssh_host", "ssh_port", "ssh_password"} <= vps_columns, str(sorted(vps_columns)))
+
+real_kind = panel.omega_vps_kind
+real_status = panel.lxc_status
+real_set_pw = panel.lxc_set_root_password
+real_ssh_access = panel._ensure_lxc_ssh_access
+real_call_node = panel.call_node_api
+real_get_node = panel.get_node_for_vps
+real_firewall = panel._open_ssh_firewall_port
+real_node_host = panel._node_ssh_host
+
+conn = panel.get_db()
+ssh_vps_id = conn.execute(
+    "INSERT INTO vps(user_id,node_id,container_id,container_name,status,ssh_password,"
+    "os_type,ram,cpu,disk,vps_type) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    (admin_id, nodes[0]["id"], "omega-check-lxc", "omega-check-lxc", "running",
+     "old-secret", "ubuntu-22.04", "1GB", "1 vCPU", "10GB", "lxc")).lastrowid
+conn.commit()
+conn.close()
+
+panel.omega_vps_kind = lambda cid: "lxc"
+panel.lxc_status = lambda cid: "running"
+panel.lxc_set_root_password = lambda cid, pw, timeout=120: (True, "")
+panel._ensure_lxc_ssh_access = lambda cid: ("panel.example.com", 22011)
+panel._open_ssh_firewall_port = lambda port: None
+panel._node_ssh_host = lambda node: "203.0.113.10"
+try:
+    access = panel._provision_ssh_access(ssh_vps_id)
+finally:
+    panel.omega_vps_kind = real_kind
+    panel.lxc_status = real_status
+    panel.lxc_set_root_password = real_set_pw
+    panel._ensure_lxc_ssh_access = real_ssh_access
+    panel._open_ssh_firewall_port = real_firewall
+    panel._node_ssh_host = real_node_host
+
+conn = panel.get_db()
+row = conn.execute("SELECT ssh_host, ssh_port, ssh_password FROM vps WHERE id=?",
+                   (ssh_vps_id,)).fetchone()
+conn.close()
+check("local LXC gets Termius-ready host/port/password stored",
+      row["ssh_host"] == "203.0.113.10" and str(row["ssh_port"]) == "22011"
+      and bool(row["ssh_password"]), str(dict(row)))
+check("provisioning returns a copyable ssh command",
+      access.get("command") == "ssh root@203.0.113.10 -p 22011", repr(access.get("command")))
+
+# A refresh without a password must not blank the stored one.
+panel._store_vps_ssh(ssh_vps_id, "203.0.113.10", 22011, "")
+conn = panel.get_db()
+kept = conn.execute("SELECT ssh_password FROM vps WHERE id=?", (ssh_vps_id,)).fetchone()["ssh_password"]
+conn.close()
+check("ssh refresh keeps the existing root password", bool(kept), repr(kept))
+
+# Remote node: the panel asks the node agent for the forwarded port.
+class _RemoteNode(dict):
+    pass
+
+remote = _RemoteNode(id=999, name="remote", is_local=0, node_url="http://198.51.100.7:5001",
+                     api_key="k", status="online")
+panel.get_node_for_vps = lambda vid: (panel.get_db().execute(
+    "SELECT * FROM vps WHERE id=?", (vid,)).fetchone(), remote)
+panel.omega_vps_kind = lambda cid: "lxc"
+panel.call_node_api = lambda *a, **k: ({"ssh_port": 22055, "password": "node-secret",
+                                       "ssh_host": "198.51.100.7"}, 200)
+try:
+    remote_access = panel._provision_ssh_access(ssh_vps_id)
+finally:
+    panel.get_node_for_vps = real_get_node
+    panel.omega_vps_kind = real_kind
+    panel.call_node_api = real_call_node
+check("remote node provisioning uses the node's SSH port",
+      remote_access["port"] == 22055 and remote_access["host"] == "198.51.100.7"
+      and remote_access["password"] == "node-secret", str(remote_access))
+
+# KVM guests cannot answer SSH requests; the error must say so calmly.
+panel.omega_vps_kind = lambda cid: "kvm"
+try:
+    panel._provision_ssh_access(ssh_vps_id)
+    kvm_error = ""
+except RuntimeError as exc:
+    kvm_error = str(exc)
+finally:
+    panel.omega_vps_kind = real_kind
+check("KVM explains why plain SSH is unavailable",
+      "KVM" in kvm_error and "SSHX" in kvm_error, kvm_error)
+
+# The VPS page shows the IP/port/password block and the setup button.
+panel._store_vps_ssh(ssh_vps_id, "203.0.113.10", 22011, "")
+panel.lxc_status = lambda cid: "running"
+panel._get_snapshots = lambda *a, **k: []
+page_client = panel.app.test_client()
+with page_client.session_transaction() as page_sess:
+    page_sess["user_id"] = admin_id
+    page_sess["is_admin"] = True
+page = page_client.get("/vps/%d" % ssh_vps_id)
+body = page.get_data(as_text=True)
+panel.lxc_status = real_status
+check("VPS page shows the Termius details", page.status_code == 200
+      and "SSH Access (Termius)" in body and "203.0.113.10" in body
+      and "22011" in body, "status=%s" % page.status_code)
+check("VPS page offers SSH setup/reset", ("/vps/%d/ssh-setup" % ssh_vps_id) in body, "")
+check("VPS page sshx fallback posts to the user route",
+      'url_for' not in body and "admin_regen_ssh" not in body, "")
+
+app_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py"),
+                  encoding="utf-8").read()
+node_source = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "node.py"),
+                   encoding="utf-8").read()
+check("sshx refresh never wipes the stored password",
+      app_source.count("COALESCE(NULLIF(?, ''), ssh_password)") >= 2, "")
+check("node agent exposes the ssh-access endpoint",
+      "/api/container/<container_id>/ssh-access" in node_source
+      and "def ensure_lxc_ssh_access" in node_source
+      and "def container_ssh_access" in node_source, "")
+
 print()
 if failures:
     print("FAILURES:", len(failures))

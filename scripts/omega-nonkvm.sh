@@ -304,6 +304,8 @@ do_status() {
   if pid_alive; then echo "OMEGA_STATUS=running"; else echo "OMEGA_STATUS=stopped"; fi
   echo "OMEGA_SSH_HOST=${SSH_BIND}"
   echo "OMEGA_SSH_PORT=$(state_value PORT "")"
+  # The panel needs the root password to show Termius/ssh credentials.
+  echo "OMEGA_SSH_PASSWORD=$(state_value SSH_PASSWORD "")"
 }
 
 do_ip() {

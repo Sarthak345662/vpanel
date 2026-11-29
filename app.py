@@ -559,11 +559,33 @@ def _lxc_add_proxy_device(name, port):
     code, _resp = _lxd_request('PATCH', f"/1.0/instances/{name}", data={"devices": devices})
     return code in (200, 202)
 
+def _existing_lxc_ssh_port(name):
+    """Port of the SSH proxy device this container already has, or 0."""
+    code, resp = _lxd_request('GET', f"/1.0/instances/{name}")
+    if code != 200 or not isinstance(resp, dict):
+        return 0
+    devices = (resp.get("metadata") or {}).get("devices") or {}
+    for key, dev in devices.items():
+        if not str(key).startswith("ssh-") or (dev or {}).get("type") != "proxy":
+            continue
+        match = re.search(r":(\d+)\s*$", str((dev or {}).get("listen") or ""))
+        if match:
+            return int(match.group(1))
+    return 0
+
 def _ensure_lxc_ssh_access(name):
     """Expose the container's sshd on a host port that really accepts TCP."""
-    lxc_enable_ssh(name)
     host = _panel_public_host()
-    port = _free_tcp_port()
+    port = _existing_lxc_ssh_port(name)
+    if port and _port_open("127.0.0.1", port):
+        return host, port
+    try:
+        _lxc_fix_networking(name)
+    except Exception:
+        app.logger.debug("Guest networking repair failed for %s", name, exc_info=True)
+    lxc_enable_ssh(name)
+    if not port:
+        port = _free_tcp_port()
     if not port:
         app.logger.warning("No free host port for SSH on %s", name)
         return host, 0
@@ -594,16 +616,139 @@ def lxc_enable_ssh(name, timeout=120):
     script = ("if ! command -v sshd >/dev/null 2>&1; then "
               "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server) >/dev/null 2>&1 || "
               "apk add --no-cache openssh >/dev/null 2>&1 || true; fi; "
-              "sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
+              "mkdir -p /etc/ssh; "
+              "sed -i 's/^#\\{0,1\\}PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
+              "grep -q '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null || "
+              "echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config; "
+              "grep -q '^PasswordAuthentication' /etc/ssh/sshd_config 2>/dev/null || "
+              "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; "
+              "ssh-keygen -A >/dev/null 2>&1 || true; "
               "systemctl enable --now ssh >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || "
               "service ssh restart >/dev/null 2>&1 || /usr/sbin/sshd 2>/dev/null || true")
     try:
         code, _output = lxc_attach(name, script, timeout=timeout)
-        return code == 0
     except Exception:
         return False
-    time.sleep(2)
-    _lxc_fix_networking(name)
+    try:
+        _lxc_fix_networking(name)
+    except Exception:
+        pass
+    return code == 0
+
+def _node_ssh_host(node):
+    """Public address a client should use for a node's forwarded SSH ports."""
+    if node is not None:
+        try:
+            raw = str(node["node_url"] or "").strip()
+        except Exception:
+            raw = ""
+        if raw:
+            from urllib.parse import urlparse
+            parsed = urlparse(raw if "://" in raw else "http://" + raw)
+            host = (parsed.hostname or "").strip()
+            if host and host not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
+                return host
+    return _panel_public_host()
+
+def _open_ssh_firewall_port(port):
+    """Let Termius reach a forwarded port on hosts that run ufw."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return
+    if not port:
+        return
+    try:
+        status = subprocess.run(["ufw", "status"], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=10)
+        if "Status: active" not in (status.stdout or ""):
+            return
+        subprocess.run(["ufw", "allow", "%d/tcp" % port], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=15)
+    except Exception:
+        app.logger.debug("Could not open firewall port %s", port, exc_info=True)
+
+def _store_vps_ssh(vps_id, host, port, password=None):
+    """Remember the direct SSH endpoint; never wipe a known password."""
+    conn = get_db()
+    try:
+        conn.execute(
+            "UPDATE vps SET ssh_host=?, ssh_port=?, "
+            "ssh_password=COALESCE(NULLIF(?,''), ssh_password) WHERE id=?",
+            (str(host or "").strip(), str(port or "").strip(),
+             str(password or "").strip(), int(vps_id)))
+        conn.commit()
+    finally:
+        conn.close()
+
+def _provision_ssh_access(vps_id):
+    """Give a VPS a real host:port + root password for Termius/ssh.
+
+    Stores what it finds on the VPS row and returns
+    ``{"host", "port", "password", "command"}``. Raises RuntimeError with a
+    user-facing reason when plain SSH cannot be prepared.
+    """
+    vps, node = get_node_for_vps(vps_id)
+    if not vps:
+        raise RuntimeError("VPS was not found")
+    container_id = str(vps["container_id"] or "").strip()
+    if not container_id:
+        raise RuntimeError("This VPS has no instance yet")
+    kind = omega_vps_kind(container_id)
+    if kind == "kvm":
+        raise RuntimeError("This is a KVM guest without the panel agent, so plain SSH cannot be "
+                           "prepared automatically. Use the SSHX browser terminal instead.")
+    password = str(vps["ssh_password"] or "").strip() or secrets.token_urlsafe(16)
+    host = _node_ssh_host(node)
+    port = 0
+    if node is not None and not node["is_local"]:
+        result, code = call_node_api(
+            node["node_url"], node["api_key"],
+            f"/api/container/{container_id}/ssh-access", method="POST",
+            data={"password": password, "vps_type": kind}, timeout=240)
+        if code in (404, 405):
+            raise RuntimeError("The node agent on this node is outdated and cannot expose SSH. "
+                               "Run the panel update command on that node, then press "
+                               "Prepare SSH access again.")
+        if code not in (200, 201, 202) or not isinstance(result, dict) or result.get("error"):
+            message = (result or {}).get("error") if isinstance(result, dict) else ""
+            raise RuntimeError(message or f"The node could not expose SSH (HTTP {code})")
+        host = str(result.get("ssh_host") or host or "").strip()
+        port = int(result.get("ssh_port") or 0)
+        password = str(result.get("password") or password)
+    elif kind == "nonkvm":
+        stored_password, stored_port = _omega_nonkvm_credentials(container_id)
+        password = stored_password or password
+        try:
+            port = int(stored_port or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not port:
+            raise RuntimeError("This Non-KVM VPS has no SSH port yet. Start it from the panel "
+                               "and try again.")
+    else:
+        state = str(lxc_status(container_id) or "").lower()
+        if state != "running":
+            lxc_start(container_id)
+            lxc_wait_running(container_id, timeout=150)
+        password_ok, password_output = lxc_set_root_password(container_id, password, timeout=120)
+        if not password_ok:
+            detail = " ".join(str(password_output or "").split())[-200:]
+            raise RuntimeError("Could not set the root password inside the VPS: "
+                               + (detail or "no output"))
+        ssh_host, ssh_port = _ensure_lxc_ssh_access(container_id)
+        host = _node_ssh_host(node) or ssh_host
+        port = int(ssh_port or 0)
+        if not port:
+            raise RuntimeError("The VPS is running but its SSH port could not be opened. "
+                               "openssh-server must be installable inside the VPS.")
+    if not port:
+        raise RuntimeError("The VPS did not report an SSH port")
+    _open_ssh_firewall_port(port)
+    _store_vps_ssh(vps_id, host, port, password)
+    return {"host": host, "port": port, "password": password,
+            "command": "ssh root@%s -p %s" % (host, port)}
+
 def lxc_stop(name, timeout=60):
     code, resp = _lxd_request('PUT', f"/1.0/instances/{name}/state?wait=600", data={'action': 'stop', 'timeout': timeout})
     if code in (201, 202) and isinstance(resp, dict) and resp.get('operation'):
@@ -2787,6 +2932,13 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                         </div>
                         {% endif %}
 
+                        {% if vps['ssh_host'] and vps['ssh_port'] %}
+                        <div class="ssh-box">
+                            <code>ssh root@{{ vps['ssh_host'] }} -p {{ vps['ssh_port'] }}</code>
+                        </div>
+                        <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Termius/PuTTY: host <code>{{ vps['ssh_host'] }}</code>, port <code>{{ vps['ssh_port'] }}</code>, user <code>root</code>, password <code>{{ vps['ssh_password'] or 'open Details' }}</code></p>
+                        {% endif %}
+
                         {% if vps['ssh_command'] and 'sshx.io' in vps['ssh_command'] %}
                         <div class="ssh-box">
                             <code>{{ vps['ssh_command'] }}</code>
@@ -3544,22 +3696,42 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                         <div class="card fade-in">
                             <div class="card-title">
                                 <svg width="18" height="18"><use href="#icon-key"/></svg>
-                                SSHX Access
+                                SSH Access (Termius)
                             </div>
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Node: <strong>{{ node_name or 'not assigned' }}</strong></p>
+                            {% if vps['ssh_host'] and vps['ssh_port'] %}
+                            <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Use these details in Termius, PuTTY or any SSH client.</p>
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+                                <div><div class="text-dim" style="font-size:11px;">Host / IP</div><code>{{ vps['ssh_host'] }}</code></div>
+                                <div><div class="text-dim" style="font-size:11px;">Port</div><code>{{ vps['ssh_port'] }}</code></div>
+                                <div><div class="text-dim" style="font-size:11px;">Username</div><code>root</code></div>
+                                <div><div class="text-dim" style="font-size:11px;">Password</div><code>{{ vps['ssh_password'] or 'reset it below' }}</code></div>
+                            </div>
+                            <div class="ssh-box"><code>ssh root@{{ vps['ssh_host'] }} -p {{ vps['ssh_port'] }}</code></div>
+                            <button class="btn btn-ghost btn-sm" onclick='copyToClipboard({{ ("ssh root@" ~ vps["ssh_host"] ~ " -p " ~ vps["ssh_port"])|tojson }})' style="width:100%;margin-bottom:8px;">Copy SSH command</button>
+                            {% else %}
+                            <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
+                            {% endif %}
+                            <form method="POST" action="{{ url_for('admin_vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
+                                <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
+                            </form>
+                            <div class="card-title">
+                                <svg width="18" height="18"><use href="#icon-terminal"/></svg>
+                                Browser Terminal (SSHX)
+                            </div>
                             {% if vps['ssh_command'] and 'sshx.io' in vps['ssh_command'] %}
-                            <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Open this browser link for a terminal. No password or port needed.</p>
+                            <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Open this browser link when you do not have an SSH client.</p>
                             <div class="ssh-box"><code>{{ vps['ssh_command'] }}</code></div>
-                            <a class="btn btn-primary btn-sm" href="{{ vps['ssh_command'] }}" target="_blank" rel="noopener" style="width:100%;text-decoration:none;margin-bottom:8px;">Open SSHX</a>
+                            <a class="btn btn-ghost btn-sm" href="{{ vps['ssh_command'] }}" target="_blank" rel="noopener" style="width:100%;text-decoration:none;margin-bottom:8px;">Open SSHX</a>
                             <button class="btn btn-ghost btn-sm" onclick='copyToClipboard({{ vps['ssh_command']|tojson }})' style="width:100%;margin-bottom:8px;">Copy SSHX link</button>
                             <form method="POST" class="js-sshx" data-sshx-url="/admin/vps/{{ vps['id'] }}/sshx-job"
-                                  action="{{ url_for('regen_ssh', vps_id=vps['id']) }}">
+                                  action="{{ url_for('admin_regen_ssh', vps_id=vps['id']) }}">
                                 <button class="btn btn-ghost btn-sm" type="submit" style="width:100%;">Get a new SSHX link</button>
                             </form>
                             {% else %}
                             <p class="text-dim" style="font-size:13px;">No SSHX link yet. Create one and the VPS opens in your browser.</p>
                             <form method="POST" class="js-sshx" data-sshx-url="/admin/vps/{{ vps['id'] }}/sshx-job"
-                                  action="{{ url_for('regen_ssh', vps_id=vps['id']) }}" style="margin-top:8px;">
+                                  action="{{ url_for('admin_regen_ssh', vps_id=vps['id']) }}" style="margin-top:8px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">Create SSHX link</button>
                             </form>
                             {% endif %}
@@ -4155,22 +4327,42 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                         <div class="card fade-in">
                             <div class="card-title">
                                 <svg width="18" height="18"><use href="#icon-key"/></svg>
-                                SSHX Access
+                                SSH Access (Termius)
                             </div>
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Node: <strong>{{ node_name or 'not assigned' }}</strong></p>
+                            {% if vps['ssh_host'] and vps['ssh_port'] %}
+                            <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Use these details in Termius, PuTTY or any SSH client.</p>
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+                                <div><div class="text-dim" style="font-size:11px;">Host / IP</div><code>{{ vps['ssh_host'] }}</code></div>
+                                <div><div class="text-dim" style="font-size:11px;">Port</div><code>{{ vps['ssh_port'] }}</code></div>
+                                <div><div class="text-dim" style="font-size:11px;">Username</div><code>root</code></div>
+                                <div><div class="text-dim" style="font-size:11px;">Password</div><code>{{ vps['ssh_password'] or 'reset it below' }}</code></div>
+                            </div>
+                            <div class="ssh-box"><code>ssh root@{{ vps['ssh_host'] }} -p {{ vps['ssh_port'] }}</code></div>
+                            <button class="btn btn-ghost btn-sm" onclick='copyToClipboard({{ ("ssh root@" ~ vps["ssh_host"] ~ " -p " ~ vps["ssh_port"])|tojson }})' style="width:100%;margin-bottom:8px;">Copy SSH command</button>
+                            {% else %}
+                            <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
+                            {% endif %}
+                            <form method="POST" action="{{ url_for('vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
+                                <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
+                            </form>
+                            <div class="card-title">
+                                <svg width="18" height="18"><use href="#icon-terminal"/></svg>
+                                Browser Terminal (SSHX)
+                            </div>
                             {% if vps['ssh_command'] and 'sshx.io' in vps['ssh_command'] %}
-                            <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Open this browser link for a terminal. No password or port needed.</p>
+                            <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Open this browser link when you do not have an SSH client.</p>
                             <div class="ssh-box"><code>{{ vps['ssh_command'] }}</code></div>
-                            <a class="btn btn-primary btn-sm" href="{{ vps['ssh_command'] }}" target="_blank" rel="noopener" style="width:100%;text-decoration:none;margin-bottom:8px;">Open SSHX</a>
+                            <a class="btn btn-ghost btn-sm" href="{{ vps['ssh_command'] }}" target="_blank" rel="noopener" style="width:100%;text-decoration:none;margin-bottom:8px;">Open SSHX</a>
                             <button class="btn btn-ghost btn-sm" onclick='copyToClipboard({{ vps['ssh_command']|tojson }})' style="width:100%;margin-bottom:8px;">Copy SSHX link</button>
                             <form method="POST" class="js-sshx" data-sshx-url="/vps/{{ vps['id'] }}/sshx-job"
-                                  action="{{ url_for('admin_regen_ssh', vps_id=vps['id']) }}">
+                                  action="{{ url_for('regen_ssh', vps_id=vps['id']) }}">
                                 <button class="btn btn-ghost btn-sm" type="submit" style="width:100%;">Get a new SSHX link</button>
                             </form>
                             {% else %}
                             <p class="text-dim" style="font-size:13px;">No SSHX link yet. Create one and the VPS opens in your browser.</p>
                             <form method="POST" class="js-sshx" data-sshx-url="/vps/{{ vps['id'] }}/sshx-job"
-                                  action="{{ url_for('admin_regen_ssh', vps_id=vps['id']) }}" style="margin-top:8px;">
+                                  action="{{ url_for('regen_ssh', vps_id=vps['id']) }}" style="margin-top:8px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">Create SSHX link</button>
                             </form>
                             {% endif %}
@@ -10418,6 +10610,8 @@ def init_db():
             container_id TEXT,
             container_name TEXT,
             ssh_command TEXT,
+            ssh_host TEXT DEFAULT '',
+            ssh_port TEXT DEFAULT '',
             status TEXT DEFAULT 'creating',
             os_type TEXT DEFAULT 'ubuntu-22.04',
             ram TEXT DEFAULT '2GB',
@@ -10562,7 +10756,7 @@ def init_db():
         )
     """)
     conn.commit()
-    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', [])]
+    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', [])]
     for sql, params in migrations:
         try:
             conn.execute(sql, params)
@@ -12301,12 +12495,57 @@ def regen_ssh(vps_id):
         flash(f'Could not regenerate SSHX credentials: {exc}', 'error')
         return redirect(url_for('vps_detail', vps_id=vps_id))
     conn = get_db()
-    conn.execute('UPDATE vps SET ssh_command = ?, ssh_password = ? WHERE id = ?', (command, password, vps_id))
+    conn.execute('UPDATE vps SET ssh_command = ?, '
+                 "ssh_password = COALESCE(NULLIF(?, ''), ssh_password) WHERE id = ?",
+                 (command, password, vps_id))
     conn.commit()
     conn.close()
     add_log('info', f"SSHX credentials regenerated for {vps['container_name']}: {command}", 'vps')
     flash('SSHX credentials regenerated: ' + command, 'success')
     return redirect(url_for('vps_detail', vps_id=vps_id))
+@app.route('/vps/<int:vps_id>/ssh-setup', methods=['POST'])
+@login_required
+def vps_ssh_setup(vps_id):
+    vps, node = get_node_for_vps(vps_id)
+    if not vps:
+        flash('VPS not found', 'error')
+        return redirect(url_for('dashboard'))
+    conn = get_db()
+    is_shared = conn.execute('SELECT 1 FROM vps_shares WHERE vps_id = ? AND shared_with = ?',
+                             (vps_id, session['user_id'])).fetchone()
+    conn.close()
+    if vps['user_id'] != session['user_id'] and not is_shared and not session.get('is_admin'):
+        flash('VPS not found', 'error')
+        return redirect(url_for('dashboard'))
+    try:
+        access = _provision_ssh_access(vps_id)
+    except Exception as exc:
+        add_log('error', f"SSH setup failed for {vps['container_name']}: {exc}", 'vps')
+        flash(f'SSH access could not be prepared: {exc}', 'error')
+        return redirect(url_for('vps_detail', vps_id=vps_id))
+    add_log('info', f"SSH access ready for {vps['container_name']}: {access['command']}", 'vps')
+    flash("SSH access ready: %s (user root, password %s)"
+          % (access['command'], access['password']), 'success')
+    return redirect(url_for('vps_detail', vps_id=vps_id))
+
+@app.route('/admin/vps/<int:vps_id>/ssh-setup', methods=['POST'])
+@admin_required
+def admin_vps_ssh_setup(vps_id):
+    vps, node = get_node_for_vps(vps_id)
+    if not vps:
+        flash('VPS not found', 'error')
+        return redirect(url_for('admin_all_vps'))
+    try:
+        access = _provision_ssh_access(vps_id)
+    except Exception as exc:
+        add_log('error', f"SSH setup failed for {vps['container_name']}: {exc}", 'vps')
+        flash(f'SSH access could not be prepared: {exc}', 'error')
+        return redirect(url_for('admin_vps_detail', vps_id=vps_id))
+    add_log('info', f"SSH access ready for {vps['container_name']}: {access['command']}", 'vps')
+    flash("SSH access ready: %s (user root, password %s)"
+          % (access['command'], access['password']), 'success')
+    return redirect(url_for('admin_vps_detail', vps_id=vps_id))
+
 @app.route('/admin/vps/<int:vps_id>/regen-ssh', methods=['POST'])
 @admin_required
 def admin_regen_ssh(vps_id):
@@ -12321,7 +12560,9 @@ def admin_regen_ssh(vps_id):
         flash(f'Could not regenerate SSHX credentials: {exc}', 'error')
         return redirect(url_for('admin_vps_detail', vps_id=vps_id))
     conn = get_db()
-    conn.execute('UPDATE vps SET ssh_command = ?, ssh_password = ? WHERE id = ?', (command, password, vps_id))
+    conn.execute('UPDATE vps SET ssh_command = ?, '
+                 "ssh_password = COALESCE(NULLIF(?, ''), ssh_password) WHERE id = ?",
+                 (command, password, vps_id))
     conn.commit()
     conn.close()
     add_log('info', f"SSHX credentials regenerated for {vps['container_name']}: {command}", 'vps')
@@ -14857,21 +15098,26 @@ def _create_vps_for_user(user, data):
                       vps_type=vps_type)
         password = secrets.token_urlsafe(16)
         ssh_link = ""
+        ssh_host = ""
+        ssh_port = ""
         if vps_type == "nonkvm":
             password = instance_info.get("ssh_password") or password
             ssh_host = str(instance_info.get("ssh_host") or "").strip()
             if not ssh_host or ssh_host in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
-                ssh_host = _panel_public_host() or ssh_host or "127.0.0.1"
-            ssh_port = instance_info.get("ssh_port") or ""
+                ssh_host = _node_ssh_host(node) or ssh_host or "127.0.0.1"
+            ssh_port = str(instance_info.get("ssh_port") or "")
             ssh_link = f"ssh root@{ssh_host}" + (f" -p {ssh_port}" if ssh_port else "")
         elif node["is_local"]:
             password_ok, password_output = lxc_set_root_password(container_id, password, timeout=90)
             if password_ok:
                 _omega_report(data, 70, "Root password set — opening SSH access…", vps_type=vps_type)
                 try:
-                    ssh_host, ssh_port = _ensure_lxc_ssh_access(container_id)
+                    panel_host, ssh_port = _ensure_lxc_ssh_access(container_id)
+                    ssh_host = _node_ssh_host(node) or panel_host
+                    ssh_port = str(ssh_port or "")
                     if ssh_host:
                         ssh_link = f"ssh root@{ssh_host}" + (f" -p {ssh_port}" if ssh_port else "")
+                        _open_ssh_firewall_port(ssh_port)
                 except Exception:
                     app.logger.exception("Could not expose SSH for %s", container_id)
             else:
@@ -14918,6 +15164,24 @@ def _create_vps_for_user(user, data):
         )
         conn.commit()
         vps_id = cur.lastrowid
+        if not (ssh_host and ssh_port) and (vps_type == "nonkvm" or not node["is_local"]):
+            try:
+                _omega_report(data, 88, "Preparing direct SSH (Termius) access…",
+                              vps_type=vps_type)
+                access = _provision_ssh_access(vps_id)
+                ssh_host, ssh_port = access["host"], str(access["port"])
+                password = access["password"]
+            except Exception as exc:
+                app.logger.warning("Direct SSH setup failed for %s: %s", name, exc)
+                add_log("warning", f"{name}: direct SSH could not be prepared ({exc})", "vps")
+        if ssh_host and ssh_port:
+            _store_vps_ssh(vps_id, ssh_host, ssh_port, password)
+            ssh_link = f"ssh root@{ssh_host} -p {ssh_port}"
+            try:
+                conn.execute("UPDATE vps SET ssh_command=? WHERE id=?", (ssh_link, vps_id))
+                conn.commit()
+            except Exception:
+                app.logger.exception("Could not store the SSH command for VPS %s", vps_id)
         _omega_report(data, 92, "Creating the browser SSHX link…", vps_type=vps_type)
         sshx_link = _omega_create_sshx_for_new_vps(
             vps_id, vps_type,
@@ -14937,7 +15201,8 @@ def _create_vps_for_user(user, data):
             "vps_id": vps_id, "name": name, "username": "root",
             "password": password, "panel_link": panel_link,
             "os_type": os_type, "ram": ram, "cpu": cpu, "disk": disk,
-            "server_type": server_type, "vps_type": vps_type, "nesting": nesting
+            "server_type": server_type, "vps_type": vps_type, "nesting": nesting,
+            "ssh_host": ssh_host, "ssh_port": ssh_port
         }
         _notify_vps_created(user, credentials)
         log_activity(user["id"], "create_vps", "vps",
@@ -14973,8 +15238,11 @@ def _notify_vps_created(user, credentials):
                 f"Your VPS {credentials['name']} is ready",
                 "Your VPS has been created successfully.\n\n"
                 f"VPS: {credentials['name']}\nOS: {credentials.get('os_type', '')}\n"
+                f"SSH Host: {credentials.get('ssh_host') or 'see panel'}\n"
+                f"SSH Port: {credentials.get('ssh_port') or 'see panel'}\n"
                 f"Username: {credentials['username']}\nPassword: {credentials['password']}\n"
-                f"Panel Link: {panel_link}\n\nPlease change the password after your first login."
+                f"Panel Link: {panel_link}\n\nConnect with Termius/PuTTY using the host, port "
+                f"and password above. Please change the password after your first login."
             )
         except Exception:
             app.logger.exception("Could not send VPS credentials email")
@@ -19206,12 +19474,14 @@ def _omega_nonkvm_credentials(name):
     except Exception:
         app.logger.exception("Could not read Non-KVM credentials for %s", name)
     port = ""
+    status_password = ""
     try:
         info = _omega_vps_backend_module().status(name, "nonkvm")
         port = str(info.get("ssh_port") or "")
+        status_password = str(info.get("password") or "")
     except Exception:
         port = ""
-    return password, port
+    return (password or status_password), port
 
 
 def _omega_ssh_exec(port, password, command, timeout=60):

@@ -337,7 +337,8 @@ def status(name: str, vps_type: str = DEFAULT_TYPE) -> dict:
         state = str(info.get("OMEGA_STATUS") or "").strip().lower()
         if state in {"running", "stopped", "not_found"}:
             return {"state": state, "ip": info.get("OMEGA_SSH_HOST", "127.0.0.1"),
-                    "ssh_port": info.get("OMEGA_SSH_PORT", ""), "raw": output[-600:]}
+                    "ssh_port": info.get("OMEGA_SSH_PORT", ""),
+                    "password": info.get("OMEGA_SSH_PASSWORD", ""), "raw": output[-600:]}
         lowered = (output or "").lower()
         if "does not exist" in lowered or "not exist" in lowered:
             return {"state": "not_found", "ip": "", "ssh_port": "", "raw": output[-600:]}
@@ -346,10 +347,10 @@ def status(name: str, vps_type: str = DEFAULT_TYPE) -> dict:
     if code != 0:
         lowered = (output or "").lower()
         state = "not_found" if ("not found" in lowered or "does not exist" in lowered) else "unknown"
-        return {"state": state, "ip": "", "ssh_port": "", "raw": output[-600:]}
+        return {"state": state, "ip": "", "ssh_port": "", "password": "", "raw": output[-600:]}
     running = "status: running" in output.lower()
     return {"state": "running" if running else "stopped", "ip": instance_ip(name, vps_type),
-            "ssh_port": "", "raw": output[-600:]}
+            "ssh_port": "", "password": "", "raw": output[-600:]}
 
 
 def create_instance(name: str, image_alias: str, vps_type: str = DEFAULT_TYPE,
