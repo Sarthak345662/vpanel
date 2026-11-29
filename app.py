@@ -3252,9 +3252,10 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                     <label>VPS Type</label>
                     <select name="vps_type" class="form-control">
                         <option value="lxc" selected>LXC container</option>
-                        <option value="kvm">KVM VM (KVM ON)</option>
+                        <option value="kvm"{{ ' disabled' if not kvm_ok else '' }}>KVM VM (KVM ON){{ '' if kvm_ok else ' — unavailable on this node' }}</option>
                         <option value="nonkvm">Non-KVM VM (KVM OFF)</option>
                     </select>
+                    <p class="text-dim" style="font-size:10px;margin-top:4px;">KVM needs /dev/kvm on the node. A host without hardware virtualisation (for example a VPS running inside another VM) can only do LXC or Non-KVM, which runs on QEMU software emulation.</p>
                     <label class="check" style="margin-top:8px;display:flex;align-items:center;gap:8px;font-size:12px;">
                         <input type="checkbox" name="nesting" value="1"> Nesting ON (Docker / nested VMs)
                     </label>
@@ -11847,6 +11848,21 @@ def kill_process(vps_id):
         return jsonify({'success': exit_code == 0})
     except Exception as e:
         return (jsonify({'error': str(e)}), 500)
+def _omega_kvm_available():
+    """True when this panel host itself can start KVM guests."""
+    try:
+        from core import vps_types as _vps_types
+    except Exception:
+        try:
+            import vps_types as _vps_types
+        except Exception:
+            return os.path.exists('/dev/kvm')
+    try:
+        return bool(_vps_types.capabilities().get('kvm'))
+    except Exception:
+        return os.path.exists('/dev/kvm')
+
+
 @app.route('/admin')
 @admin_required
 def admin_panel():
@@ -11860,7 +11876,10 @@ def admin_panel():
     expiring_count = conn.execute("SELECT COUNT(*) as c FROM vps WHERE expires_at IS NOT NULL AND expires_at > datetime('now') AND expires_at < datetime('now', '+7 days')").fetchone()['c']
     settings = get_settings()
     conn.close()
-    return render_template('admin.html', users=users, vps_list=all_vps, nodes=nodes, total_users=total_users, total_vps=total_vps, active_vps=active_vps, expiring_count=expiring_count, settings=settings)
+    # KVM is only offered when some node can actually virtualise. Remote nodes are
+    # not probed here, so they keep the option; a local-only panel follows /dev/kvm.
+    kvm_ok = _omega_kvm_available() or any(not node['is_local'] for node in nodes)
+    return render_template('admin.html', users=users, vps_list=all_vps, nodes=nodes, total_users=total_users, total_vps=total_vps, active_vps=active_vps, expiring_count=expiring_count, settings=settings, kvm_ok=kvm_ok)
 @app.route('/admin/create-vps', methods=['GET', 'POST'])
 @admin_required
 @limiter.limit(lambda: get_rate_limit('heavy'))
@@ -19548,7 +19567,7 @@ def _omega_run_create_job(job_id, user_row, payload, base_url):
                 _omega_forget_backend(creds.get('name'))
             except Exception as exc:
                 app.logger.exception("Async VPS creation failed (job %s)", job_id)
-                _omega_job_update(job_id, status='error', progress=100,
+                _omega_job_update(job_id, status='error',
                                   message=str(exc)[:300], error=str(exc)[:3000])
     thread = threading.Thread(target=worker, name=f"omega-create-{job_id}", daemon=True)
     thread.start()
@@ -19640,7 +19659,7 @@ def omega_vps_create_job(job_id):
             idle = 0
         if idle > 600 and int(row['progress'] or 0) < 100:
             _omega_job_update(
-                job_id, status='error', progress=100,
+                job_id, status='error',
                 message='Creation stopped reporting after %d minutes. Check All VPS before retrying.' % int(idle // 60),
                 error='No progress from the create worker for %d minutes. The background job was '
                       'interrupted (a panel restart or worker timeout). The VPS may still exist: '
@@ -19724,7 +19743,7 @@ def _omega_start_sshx_job(vps_row, owner_id, base_url):
                 add_log("info", "SSHX link created for VPS %s: %s" % (vps_row["id"], link), "vps")
             except Exception as exc:
                 app.logger.warning("SSHX job %s failed: %s", job_id, exc)
-                _omega_job_update(job_id, status="error", progress=100,
+                _omega_job_update(job_id, status="error",
                                   message=str(exc)[:300], error=str(exc)[:3000])
 
     threading.Thread(target=worker, name="omega-sshx-%s" % job_id, daemon=True).start()
@@ -19819,6 +19838,9 @@ _OMEGA_CREATE_UI = r"""
   var timer = null;
   var started = 0;
   var lastProgress = -1;
+  // Errors that mean "this type can never run here", so retrying the same form
+  // would fail again; the retry button sends the user back to the type selector.
+  var TYPE_BLOCKED = /unavailable on this node|KVM virtual machines cannot start|Use the LXC type|does not support KVM|KVM acceleration is not available|Non-KVM VMs need/i;
   var stalled = 0;
   function reset(){
     title.textContent = 'Creating your VPS\u2026';
@@ -19858,6 +19880,9 @@ _OMEGA_CREATE_UI = r"""
       errBox.textContent = job.error || job.message || '';
       errBox.style.display = 'block';
       actions.style.display = 'flex';
+      var typeBlocked = TYPE_BLOCKED.test((job.message || '') + ' ' + (job.error || ''));
+      var againBtn = box.querySelector('[data-act="retry"]');
+      if (againBtn) againBtn.textContent = typeBlocked ? 'Choose another type' : 'Try again';
       return;
     }
     var elapsed = Math.round((Date.now() - started) / 1000);
@@ -19889,7 +19914,22 @@ _OMEGA_CREATE_UI = r"""
   actions.addEventListener('click', function(ev){
     var act = ev.target && ev.target.getAttribute('data-act');
     if (act === 'close') close();
-    if (act === 'retry') { close(); var f = document.querySelector('form[action*="create-vps"]'); if (f) f.querySelector('button[type=submit]').click(); }
+    if (act === 'retry') {
+      var blocked = TYPE_BLOCKED.test(errBox.textContent || '');
+      close();
+      var f = document.querySelector('form[action*="create-vps"]');
+      if (blocked) {
+        var modal = document.getElementById('createModal');
+        if (typeof openModal === 'function') { openModal('createModal'); }
+        else if (modal) { modal.classList.add('show'); }
+        if (f) {
+          var typeSel = f.querySelector('select[name="vps_type"]');
+          if (typeSel) { typeSel.value = 'nonkvm'; typeSel.focus(); }
+        }
+        return;
+      }
+      if (f) f.querySelector('button[type=submit]').click();
+    }
   });
   function form(){
     return document.querySelector('form[action*="create-vps"][method="post"], form[action*="create-vps"]');

@@ -3,6 +3,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -717,6 +718,72 @@ except Exception:  # noqa: BLE001
 check("kvm create retries without the size override when incus rejects it",
       retried and len(fake2.launches) >= 2
       and "-d" not in fake2.launches[-1], [len(fake2.launches)])
+
+# 17. Create dialog offers only the types this node can run, and a failed job
+#     must never look finished (it used to jump to 100% right before the error).
+# Remote nodes keep the KVM option (their hardware is unknown from here), so
+# this check runs on a local-only panel like the one that hit the error.
+_conn = panel.get_db()
+_conn.execute("DELETE FROM nodes WHERE is_local=0")
+_conn.commit()
+_conn.close()
+dialog_client = panel.app.test_client()
+with dialog_client.session_transaction() as sess:
+    sess["user_id"] = admin_id
+    sess["username"] = "admin"
+    sess["is_admin"] = True
+page = dialog_client.get("/admin")
+admin_html = page.get_data(as_text=True)
+kvm_here = panel._omega_kvm_available()
+check("GET /admin renders the New VPS dialog",
+      page.status_code == 200 and 'name="vps_type"' in admin_html,
+      f"status={page.status_code}")
+_kvm_at = admin_html.find('value="kvm"')
+check("New VPS dialog disables KVM when the node cannot virtualise",
+      (("unavailable on this node" in admin_html) == (not kvm_here))
+      and (("disabled" in admin_html[_kvm_at:_kvm_at + 60]) == (not kvm_here)),
+      f"kvm_available={kvm_here} tag={admin_html[_kvm_at:_kvm_at + 60]!r}")
+check("New VPS dialog names the LXC / Non-KVM fallback",
+      "Non-KVM, which runs on QEMU software emulation" in admin_html, "")
+check("failed create errors offer the type selector instead of a blind retry",
+      "TYPE_BLOCKED" in admin_html and "Choose another type" in admin_html, "")
+
+panel.omega_create_jobs_schema()
+conn = panel.get_db()
+job_id = conn.execute(
+    "INSERT INTO vps_create_jobs(user_id, vps_type, status, progress, message)"
+    " VALUES(?,?,?,?,?)", (admin_id, "kvm", "queued", 0, "")).lastrowid
+conn.commit()
+conn.close()
+
+real_create = panel._create_vps_for_user
+
+
+def _boom_create(user_row, payload):
+    raise RuntimeError("/dev/kvm is not available on this node, so KVM virtual machines "
+                       "cannot start here. Use the LXC type, the Non-KVM (QEMU TCG) type.")
+
+
+panel._create_vps_for_user = _boom_create
+try:
+    panel._omega_run_create_job(job_id, {"id": admin_id}, {"vps_type": "kvm"}, "http://localhost")
+    deadline = time.time() + 20
+    job_row = None
+    while time.time() < deadline:
+        conn = panel.get_db()
+        job_row = conn.execute("SELECT * FROM vps_create_jobs WHERE id=?", (job_id,)).fetchone()
+        conn.close()
+        if job_row and job_row["status"] in ("error", "done"):
+            break
+        time.sleep(0.2)
+finally:
+    panel._create_vps_for_user = real_create
+
+check("a failed create job ends as an error", bool(job_row) and job_row["status"] == "error",
+      job_row["status"] if job_row else "no row")
+check("a failed create job keeps its real progress instead of 100%",
+      bool(job_row) and int(job_row["progress"] or 0) < 100,
+      job_row["progress"] if job_row else "no row")
 
 print()
 if failures:
