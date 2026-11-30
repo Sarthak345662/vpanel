@@ -803,6 +803,8 @@ real_call_node = panel.call_node_api
 real_get_node = panel.get_node_for_vps
 real_firewall = panel._open_ssh_firewall_port
 real_node_host = panel._node_ssh_host
+real_enable_ssh = panel.lxc_enable_ssh
+real_verify_pw = panel._ssh_password_works
 
 conn = panel.get_db()
 ssh_vps_id = conn.execute(
@@ -817,8 +819,10 @@ panel.omega_vps_kind = lambda cid: "lxc"
 panel.lxc_status = lambda cid: "running"
 panel.lxc_set_root_password = lambda cid, pw, timeout=120: (True, "")
 panel._ensure_lxc_ssh_access = lambda cid: ("panel.example.com", 22011)
-panel._open_ssh_firewall_port = lambda port: None
+panel._open_ssh_firewall_port = lambda port, protocol="tcp": None
 panel._node_ssh_host = lambda node: "203.0.113.10"
+panel.lxc_enable_ssh = lambda cid, timeout=120: True
+panel._ssh_password_works = lambda port, pw, timeout=45: (True, "")
 try:
     access = panel._provision_ssh_access(ssh_vps_id)
 finally:
@@ -828,6 +832,8 @@ finally:
     panel._ensure_lxc_ssh_access = real_ssh_access
     panel._open_ssh_firewall_port = real_firewall
     panel._node_ssh_host = real_node_host
+    panel.lxc_enable_ssh = real_enable_ssh
+    panel._ssh_password_works = real_verify_pw
 
 conn = panel.get_db()
 row = conn.execute("SELECT ssh_host, ssh_port, ssh_password FROM vps WHERE id=?",
@@ -878,6 +884,32 @@ finally:
     panel.omega_vps_kind = real_kind
 check("KVM explains why plain SSH is unavailable",
       "KVM" in kvm_error and "SSHX" in kvm_error, kvm_error)
+
+# A password that the guest refuses must never be saved as ready.
+panel.omega_vps_kind = lambda cid: "lxc"
+panel.lxc_status = lambda cid: "running"
+panel.lxc_enable_ssh = lambda cid, timeout=120: True
+panel.lxc_set_root_password = lambda cid, pw, timeout=120: (True, "")
+panel._ensure_lxc_ssh_access = lambda cid: ("panel.example.com", 22011)
+panel._node_ssh_host = lambda node: "203.0.113.10"
+panel._open_ssh_firewall_port = lambda port, protocol="tcp": None
+panel._ssh_password_works = lambda port, pw, timeout=45: (False, "Permission denied (password).")
+try:
+    panel._provision_ssh_access(ssh_vps_id)
+    bad_pw_error = ""
+except RuntimeError as exc:
+    bad_pw_error = str(exc)
+finally:
+    panel.omega_vps_kind = real_kind
+    panel.lxc_status = real_status
+    panel.lxc_enable_ssh = real_enable_ssh
+    panel.lxc_set_root_password = real_set_pw
+    panel._ensure_lxc_ssh_access = real_ssh_access
+    panel._node_ssh_host = real_node_host
+    panel._open_ssh_firewall_port = real_firewall
+    panel._ssh_password_works = real_verify_pw
+check("a password SSH refuses is never reported as ready",
+      "refuses the root password" in bad_pw_error, bad_pw_error)
 
 # The VPS page shows the IP/port/password block and the setup button.
 panel._store_vps_ssh(ssh_vps_id, "203.0.113.10", 22011, "")
@@ -1172,6 +1204,65 @@ check("phones get a usable panel layout",
       and "max-height: 88vh" in app_src, "")
 check("the mobile sidebar closes after a tap",
       "closest('.sidebar a')" in app_src and "classList.remove('open')" in app_src, "")
+
+# --- Section 24: working SSH password + Minecraft port forwards -------------
+check("container sshd gets a password-auth drop-in",
+      "00-vizion-password.conf" in app_src and "00-vizion-password.conf" in node_src
+      and "50-cloud-init.conf" in app_src and "systemctl restart ssh" in app_src, "")
+check("the password shown is tested with a real ssh login",
+      "def _ssh_password_works" in app_src
+      and "_ssh_password_works(port, password)" in app_src
+      and "SSH refuses the root password" in app_src, "")
+check("the node tests the password before answering the panel",
+      "def _ssh_password_check" in node_src
+      and "_ssh_password_check(port, password)" in node_src
+      and "password = env.get('SSH_PASSWORD') or password" in node_src, "")
+check("a Non-KVM VPS reports the password it really uses",
+      "return (status_password or password), port" in app_src, "")
+
+_ports_tpl = panel.EMBEDDED_TEMPLATES.get("ports.html", "")
+check("the ports page offers a Minecraft preset and an external port",
+      'value="minecraft"' in _ports_tpl
+      and 'name="external_port"' in _ports_tpl
+      and 'name="forward_kind"' in _ports_tpl
+      and "Wings/Pterodactyl" in _ports_tpl, "")
+try:
+    panel.app.jinja_env.get_template("ports.html")
+    _ports_tpl_ok = True
+except Exception as _ports_exc:
+    _ports_tpl_ok = str(_ports_exc)[:200]
+check("the ports page template compiles", _ports_tpl_ok is True, str(_ports_tpl_ok))
+
+
+class _EmptyForwardDB:
+    def execute(self, *args, **kwargs):
+        return []
+
+
+check("a Minecraft forward keeps port 25565 when it is free",
+      panel._pick_forward_port(_EmptyForwardDB(), "", "tcp", 25565, False) == 25565, "")
+check("a requested external port is honoured",
+      panel._pick_forward_port(_EmptyForwardDB(), "25566", "tcp", 25565, False) == 25566, "")
+try:
+    panel._pick_forward_port(_EmptyForwardDB(), "not-a-port", "tcp", 0, False)
+    _bad_port_rejected = False
+except ValueError:
+    _bad_port_rejected = True
+check("a broken external port is refused", _bad_port_rejected, "")
+check("a Minecraft preset forces the TCP path",
+      "if preset == 'minecraft':" in app_src
+      and "forward_kind = 'tcp'" in app_src
+      and "preferred = 25565 if preset == 'minecraft' else 0" in app_src, "")
+check("port forwards store their protocol and label",
+      "ALTER TABLE port_forwards ADD COLUMN protocol" in app_src
+      and "ALTER TABLE port_forwards ADD COLUMN label" in app_src
+      and "'ipv4', pid, 'tcp', label" in app_src, "")
+check("the join address is IP:port and the port is opened",
+      '"%s:%d" % (public_ipv4, external_port)' in app_src
+      and "_open_ssh_firewall_port(external_port)" in app_src, "")
+check("the node opens the port and reports a dead socat",
+      "_open_firewall_port(port, protocol)" in node_src
+      and "socat could not listen" in node_src, "")
 
 print()
 if failures:

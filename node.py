@@ -408,19 +408,20 @@ def nonkvm_env(name):
     return env
 
 
-def _open_firewall_port(port):
-    """Open a forwarded SSH port on nodes that run ufw."""
+def _open_firewall_port(port, protocol='tcp'):
+    """Open a forwarded TCP/UDP port on nodes that run ufw."""
     try:
         port = int(port)
     except (TypeError, ValueError):
         return
     if not port:
         return
+    rule = '%d/%s' % (port, 'udp' if str(protocol or '').lower() == 'udp' else 'tcp')
     try:
         status = subprocess.run(['ufw', 'status'], capture_output=True, text=True, timeout=10)
         if 'Status: active' not in (status.stdout or ''):
             return
-        subprocess.run(['ufw', 'allow', '%d/tcp' % port], capture_output=True, timeout=15)
+        subprocess.run(['ufw', 'allow', rule], capture_output=True, timeout=15)
     except Exception:
         pass
 
@@ -493,30 +494,36 @@ def lxc_container_ipv4(name):
 
 
 def lxc_enable_ssh(name, timeout=180):
-    """Make sure sshd is installed, running and accepts root passwords."""
+    """Make sure sshd is installed and really accepts root passwords.
+
+    Cloud images ship sshd_config.d/50-cloud-init.conf with
+    PasswordAuthentication no, and sshd keeps the first value it reads, so a
+    line appended to the bottom of sshd_config never applied. The drop-in below
+    sorts first and the cloud-image opt-out is removed; sshd is restarted (not
+    only enabled) so the change takes effect immediately.
+    """
     script = (
         "export DEBIAN_FRONTEND=noninteractive; "
         "if ! command -v sshd >/dev/null 2>&1; then "
         "(apt-get update -qq && apt-get install -y -qq openssh-server) >/dev/null 2>&1 || "
         "apk add --no-cache openssh >/dev/null 2>&1 || "
         "dnf install -y openssh-server >/dev/null 2>&1 || true; fi; "
-        "mkdir -p /etc/ssh; "
+        "mkdir -p /etc/ssh/sshd_config.d; "
+        "rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf "
+        "/etc/ssh/sshd_config.d/60-cloudimg-settings.conf; "
+        "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\n' "
+        "> /etc/ssh/sshd_config.d/00-vizion-password.conf; "
         "sed -i 's/^#\\{0,1\\}PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
-        "grep -q '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null || "
-        "echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config; "
+        "sed -i 's/^#\\{0,1\\}PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
         "grep -q '^PasswordAuthentication' /etc/ssh/sshd_config 2>/dev/null || "
         "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; "
         "ssh-keygen -A >/dev/null 2>&1 || true; "
-        "systemctl enable --now ssh >/dev/null 2>&1 || "
-        "systemctl enable --now sshd >/dev/null 2>&1 || "
-        "systemctl restart ssh >/dev/null 2>&1 || "
-        "systemctl restart sshd >/dev/null 2>&1 || "
-        "service ssh restart >/dev/null 2>&1 || "
-        "service sshd restart >/dev/null 2>&1 || "
+        "systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || "
+        "service ssh restart >/dev/null 2>&1 || service sshd restart >/dev/null 2>&1 || "
         "rc-service sshd restart >/dev/null 2>&1 || /usr/sbin/sshd 2>/dev/null || true; "
+        "systemctl enable ssh >/dev/null 2>&1 || true; "
         "if command -v ss >/dev/null 2>&1; then ss -ltn 2>/dev/null | grep -q ':22 ' && exit 0; fi; "
-        "pgrep -x sshd >/dev/null 2>&1"
-    )
+        "pgrep -x sshd >/dev/null 2>&1")
     code, _out = lxc_attach(name, script, timeout=timeout)
     return code == 0
 
@@ -526,7 +533,10 @@ def lxc_set_root_password(name, password, timeout=150):
     entry = shlex.quote('root:' + str(password))
     script = ("i=0; while [ $i -lt 30 ]; do "
               "if command -v chpasswd >/dev/null 2>&1; then "
-              "printf '%s\\n' " + entry + " | chpasswd && exit 0; fi; "
+              "if printf '%s\\n' " + entry + " | chpasswd; then "
+              "usermod -U root >/dev/null 2>&1 || passwd -u root >/dev/null 2>&1 || true; "
+              "chage -E -1 -M 99999 root >/dev/null 2>&1 || true; "
+              "exit 0; fi; fi; "
               "i=$((i+1)); sleep 2; done; exit 1")
     code, _out = lxc_attach(name, script, timeout=timeout)
     if code == 0:
@@ -1284,6 +1294,46 @@ def regen_ssh(container_id):
         return jsonify({'error': str(e)}), 500
 
 
+def _ssh_password_check(port, password, timeout=40):
+    """Log in with the password the panel will show, like Termius does.
+
+    Returns (True, "") on success. A node without an ssh client skips the check
+    (True) instead of blocking a setup it cannot test.
+    """
+    ssh = shutil.which('ssh')
+    if not ssh:
+        return True, ''
+    askpass = None
+    try:
+        fd, askpass = tempfile.mkstemp(prefix='vizion-askpass-', suffix='.sh')
+        with os.fdopen(fd, 'w') as handle:
+            handle.write('#!/bin/sh\nprintf "%s\n" "$VIZION_SSH_PASSWORD"\n')
+        os.chmod(askpass, 0o700)
+        env = dict(os.environ)
+        env.update({'VIZION_SSH_PASSWORD': str(password or ''),
+                    'SSH_ASKPASS': askpass, 'SSH_ASKPASS_REQUIRE': 'force',
+                    'DISPLAY': env.get('DISPLAY') or ':0'})
+        proc = subprocess.run(
+            [ssh, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+             '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
+             '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=20',
+             '-p', str(int(port)), 'root@127.0.0.1', 'true'],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=timeout)
+        if proc.returncode == 0:
+            return True, ''
+        detail = ' '.join((proc.stdout or b'').decode('utf-8', 'ignore').split())[-200:]
+        return False, detail or ('ssh exited with %s' % proc.returncode)
+    except Exception as exc:
+        return False, str(exc)[:200]
+    finally:
+        if askpass:
+            try:
+                os.unlink(askpass)
+            except OSError:
+                pass
+
+
 @app.route('/api/container/<container_id>/ssh-access', methods=['POST'])
 @require_api_key
 def container_ssh_access(container_id):
@@ -1293,10 +1343,6 @@ def container_ssh_access(container_id):
     password = str(data.get('password') or '').strip()
     try:
         if vps_type == 'nonkvm' or is_nonkvm(container_id):
-            if data.get('repair'):
-                # Re-run cloud-init so password logins work on guests created
-                # before the sshd drop-in existed.
-                nonkvm_action(container_id, 'fix-ssh', timeout=420)
             env = nonkvm_env(container_id)
             try:
                 port = int(env.get('PORT') or 0)
@@ -1304,8 +1350,20 @@ def container_ssh_access(container_id):
                 port = 0
             if not port:
                 return jsonify({'error': 'This Non-KVM VPS has no SSH port yet; start it once and retry'}), 400
-            password = password or env.get('SSH_PASSWORD') or ''
+            # The guest's own state file holds the password cloud-init set; a
+            # value passed by the panel can be stale, so the guest wins.
+            password = env.get('SSH_PASSWORD') or password
             _open_firewall_port(port)
+            ok, detail = _ssh_password_check(port, password)
+            if not ok:
+                # Re-run cloud-init: it rewrites the sshd drop-in and password.
+                nonkvm_action(container_id, 'fix-ssh', timeout=420)
+                env = nonkvm_env(container_id)
+                password = env.get('SSH_PASSWORD') or password
+                ok, detail = _ssh_password_check(port, password)
+            if not ok:
+                return jsonify({'error': 'The guest is running but SSH refuses the root password'
+                                         + (': ' + detail if detail else '')}), 500
             return jsonify({'status': 'ok', 'vps_type': 'nonkvm',
                             'ssh_port': port, 'password': password})
 
@@ -1323,6 +1381,7 @@ def container_ssh_access(container_id):
             time.sleep(2)
 
         password = password or secrets.token_urlsafe(16)
+        lxc_enable_ssh(container_id)
         if not lxc_set_root_password(container_id, password):
             return jsonify({'error': 'Could not set the root password inside the container'}), 500
         port = ensure_lxc_ssh_access(container_id)
@@ -1330,6 +1389,15 @@ def container_ssh_access(container_id):
             return jsonify({'error': 'The container is running but its SSH port could not be '
                                      'exposed on this node'}), 500
         _open_firewall_port(port)
+        ok, detail = _ssh_password_check(port, password)
+        if not ok:
+            lxc_enable_ssh(container_id)
+            lxc_set_root_password(container_id, password)
+            time.sleep(1)
+            ok, detail = _ssh_password_check(port, password)
+        if not ok:
+            return jsonify({'error': 'The container is running but SSH refuses the root password'
+                                     + (': ' + detail if detail else '')}), 500
         return jsonify({'status': 'ok', 'vps_type': 'lxc',
                         'ssh_port': port, 'password': password})
     except Exception as e:
@@ -1613,6 +1681,9 @@ def socat_start():
     port = data.get('port')
     container_ip = data.get('container_ip')
     container_port = data.get('container_port', port)
+    protocol = str(data.get('protocol') or 'tcp').strip().lower()
+    if protocol not in ('tcp', 'udp'):
+        protocol = 'tcp'
 
     if not all([listen_ip, port, container_ip]):
         return jsonify({'error': 'listen_ip, port, and container_ip are required'}), 400
@@ -1621,6 +1692,7 @@ def socat_start():
         import signal
         pidfile = f'/tmp/socat_{port}.pid'
         logfile = f'/tmp/socat_{port}.log'
+        proto = 'UDP' if protocol == 'udp' else 'TCP'
 
         # Kill a previous forwarder on the same port
         if os.path.exists(pidfile):
@@ -1634,15 +1706,25 @@ def socat_start():
 
         proc = subprocess.Popen(
             ['socat',
-             f'TCP-LISTEN:{port},bind=0.0.0.0,reuseaddr,fork',
-             f'TCP:{container_ip}:{container_port}'],
+             f'{proto}4-LISTEN:{port},bind=0.0.0.0,reuseaddr,fork',
+             f'{proto}4:{container_ip}:{container_port}'],
             stdout=open(logfile, 'w'),
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         with open(pidfile, 'w') as f:
             f.write(str(proc.pid))
-        return jsonify({'status': 'ok', 'pid': proc.pid})
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            try:
+                with open(logfile) as f:
+                    detail = f.read()[-300:]
+            except OSError:
+                detail = ''
+            return jsonify({'error': 'socat could not listen on port %s%s'
+                                     % (port, (': ' + detail) if detail else '')}), 500
+        _open_firewall_port(port, protocol)
+        return jsonify({'status': 'ok', 'pid': proc.pid, 'protocol': protocol})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

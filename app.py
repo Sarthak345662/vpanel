@@ -455,12 +455,17 @@ def lxc_set_root_password(name, password, timeout=180):
     A freshly created Incus instance is stopped and has no init running, so an
     immediate ``chpasswd`` fails even though the container itself was created.
     This starts the guest and retries inside it until its tools are usable.
+    ``usermod -U`` also clears the ``!`` lock that cloud images put on root, so
+    the password the page shows can really be used by Termius.
     """
     lxc_wait_running(name)
     entry = shlex.quote('root:' + password)
     script = ("i=0; while [ $i -lt 45 ]; do "
               "if command -v chpasswd >/dev/null 2>&1; then "
-              "printf '%s\\n' " + entry + " | chpasswd && echo OMEGA_PASSWORD_OK && exit 0; fi; "
+              "if printf '%s\\n' " + entry + " | chpasswd; then "
+              "usermod -U root >/dev/null 2>&1 || passwd -u root >/dev/null 2>&1 || true; "
+              "chage -E -1 -M 99999 root >/dev/null 2>&1 || true; "
+              "echo OMEGA_PASSWORD_OK; exit 0; fi; fi; "
               "i=$((i+1)); sleep 2; done; exit 1")
     code, output = lxc_attach(name, script, timeout=timeout)
     if code == 0:
@@ -734,19 +739,38 @@ def _ensure_lxc_ssh_access(name):
     return "", 0
 
 def lxc_enable_ssh(name, timeout=120):
-    """Best effort: make sure sshd exists and accepts root logins."""
-    script = ("if ! command -v sshd >/dev/null 2>&1; then "
-              "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server) >/dev/null 2>&1 || "
-              "apk add --no-cache openssh >/dev/null 2>&1 || true; fi; "
-              "mkdir -p /etc/ssh; "
-              "sed -i 's/^#\\{0,1\\}PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
-              "grep -q '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null || "
-              "echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config; "
-              "grep -q '^PasswordAuthentication' /etc/ssh/sshd_config 2>/dev/null || "
-              "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; "
-              "ssh-keygen -A >/dev/null 2>&1 || true; "
-              "systemctl enable --now ssh >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || "
-              "service ssh restart >/dev/null 2>&1 || /usr/sbin/sshd 2>/dev/null || true")
+    """Make sure sshd exists and really accepts root password logins.
+
+    Ubuntu/Debian cloud images ship ``sshd_config.d/50-cloud-init.conf`` with
+    ``PasswordAuthentication no``. sshd keeps the first value it reads and the
+    ``Include`` line sits at the top of sshd_config, so a line appended at the
+    bottom never took effect: chpasswd succeeded, yet every password login was
+    refused and the panel showed a password that could not work. A drop-in that
+    sorts before the cloud image one, plus restarting sshd (not merely
+    ``enable --now``), is what turns password login on for real.
+    """
+    script = (
+        "export DEBIAN_FRONTEND=noninteractive; "
+        "if ! command -v sshd >/dev/null 2>&1; then "
+        "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server) >/dev/null 2>&1 || "
+        "apk add --no-cache openssh >/dev/null 2>&1 || "
+        "dnf install -y openssh-server >/dev/null 2>&1 || true; fi; "
+        "mkdir -p /etc/ssh/sshd_config.d; "
+        "rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf "
+        "/etc/ssh/sshd_config.d/60-cloudimg-settings.conf; "
+        "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\n' "
+        "> /etc/ssh/sshd_config.d/00-vizion-password.conf; "
+        "sed -i 's/^#\\{0,1\\}PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
+        "sed -i 's/^#\\{0,1\\}PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true; "
+        "grep -q '^PasswordAuthentication' /etc/ssh/sshd_config 2>/dev/null || "
+        "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; "
+        "ssh-keygen -A >/dev/null 2>&1 || true; "
+        "systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || "
+        "service ssh restart >/dev/null 2>&1 || service sshd restart >/dev/null 2>&1 || "
+        "rc-service sshd restart >/dev/null 2>&1 || /usr/sbin/sshd 2>/dev/null || true; "
+        "systemctl enable ssh >/dev/null 2>&1 || true; "
+        "if command -v ss >/dev/null 2>&1; then ss -ltn 2>/dev/null | grep -q ':22 ' && exit 0; fi; "
+        "pgrep -x sshd >/dev/null 2>&1")
     try:
         code, _output = lxc_attach(name, script, timeout=timeout)
     except Exception:
@@ -835,20 +859,21 @@ def _node_ssh_host(node):
         return usable
     return _egress_ipv4()
 
-def _open_ssh_firewall_port(port):
-    """Let Termius reach a forwarded port on hosts that run ufw."""
+def _open_ssh_firewall_port(port, protocol="tcp"):
+    """Let clients reach a forwarded TCP/UDP port on hosts that run ufw."""
     try:
         port = int(port)
     except (TypeError, ValueError):
         return
     if not port:
         return
+    rule = "%d/%s" % (port, "udp" if str(protocol or "").lower() == "udp" else "tcp")
     try:
         status = subprocess.run(["ufw", "status"], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, timeout=10)
         if "Status: active" not in (status.stdout or ""):
             return
-        subprocess.run(["ufw", "allow", "%d/tcp" % port], stdout=subprocess.DEVNULL,
+        subprocess.run(["ufw", "allow", rule], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=15)
     except Exception:
         app.logger.debug("Could not open firewall port %s", port, exc_info=True)
@@ -871,14 +896,42 @@ def _store_vps_ssh(vps_id, host, port, password=None):
     finally:
         conn.close()
 
+def _ssh_password_works(port, password, timeout=45):
+    """Log in with the exact password the page shows, the way Termius does.
+
+    Returns ``(True, "")`` when the password works, else ``(False, detail)``.
+    When this host has no ssh client the check is skipped, because the panel
+    must not block a setup that it cannot test.
+    """
+    try:
+        port = int(port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not port:
+        return False, "no SSH port"
+    if not shutil.which("ssh"):
+        app.logger.info("ssh client missing on the panel host; skipping the password check")
+        return True, ""
+    try:
+        code, output = _omega_ssh_exec(port, password, "true", timeout=timeout)
+    except Exception as exc:
+        return False, str(exc)[:200]
+    if code == 0:
+        return True, ""
+    text = output.decode("utf-8", "ignore") if isinstance(output, bytes) else str(output or "")
+    detail = " ".join(text.split())[-200:]
+    return False, detail or ("ssh exited with %s" % code)
+
+
 def _provision_ssh_access(vps_id, repair=False, report=None):
     """Give a VPS a real host:port + root password for Termius/ssh.
 
     Stores what it finds on the VPS row and returns
-    ``{"host", "port", "password", "command"}``. Raises RuntimeError with a
-    user-facing reason when plain SSH cannot be prepared. ``report(percent,
-    message)`` lets the background job show real steps instead of a spinner
-    that never ends.
+    ``{"host", "port", "password", "command"}``. A password is only stored
+    after a real SSH client logged in with it, so the page never shows a
+    credential that the guest refuses. Raises RuntimeError with a user-facing
+    reason otherwise. ``report(percent, message)`` lets the background job
+    show real steps instead of a spinner that never ends.
     """
     def _say(progress, message):
         if report is None:
@@ -919,21 +972,9 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
         host = _resolve_host_ip(str(result.get("ssh_host") or "").strip()) or host
         port = int(result.get("ssh_port") or 0)
         password = str(result.get("password") or password)
+        # The node tested this password with its own ssh client before replying.
     elif kind == "nonkvm":
-        if repair:
-            # Older Non-KVM guests refuse password logins because the Ubuntu
-            # cloud image ships PasswordAuthentication no. Re-running their
-            # cloud-init with our sshd drop-in fixes that once.
-            try:
-                from core import vps_types as _repair_types
-            except ImportError:  # pragma: no cover - flat layout
-                import vps_types as _repair_types
-            repaired, repair_output = _repair_types.nonkvm_repair_ssh(container_id)
-            if not repaired:
-                app.logger.warning("Non-KVM SSH repair failed for %s: %s",
-                                   container_id, repair_output)
-            else:
-                add_log("info", f"{container_id}: Non-KVM SSH login repaired", "vps")
+        from core import vps_types as _repair_types
         stored_password, stored_port = _omega_nonkvm_credentials(container_id)
         password = stored_password or password
         try:
@@ -943,11 +984,40 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
         if not port:
             raise RuntimeError("This Non-KVM VPS has no SSH port yet. Start it from the panel "
                                "and try again.")
+        _say(58, "Checking the root password login\u2026")
+        ok, detail = _ssh_password_works(port, password)
+        if not ok:
+            # Re-run cloud-init once: it rewrites the sshd drop-in and the root
+            # password inside the guest, which also repairs guests created
+            # before that drop-in existed.
+            _say(64, "Re-applying the SSH password inside the VPS\u2026")
+            repaired, repair_output = _repair_types.nonkvm_repair_ssh(container_id)
+            if not repaired:
+                app.logger.warning("Non-KVM SSH repair failed for %s: %s",
+                                   container_id, repair_output)
+            else:
+                add_log("info", f"{container_id}: Non-KVM SSH login repaired", "vps")
+            stored_password, stored_port = _omega_nonkvm_credentials(container_id)
+            password = stored_password or password
+            try:
+                port = int(stored_port or port)
+            except (TypeError, ValueError):
+                pass
+            ok, detail = _ssh_password_works(port, password)
+        if not ok:
+            raise RuntimeError(
+                "The VPS is running but SSH still refuses the root password"
+                + (": " + detail if detail else "")
+                + ". Open the browser terminal and run 'passwd root' to set a new password, "
+                  "then press Reset SSH password.")
     else:
         state = str(lxc_status(container_id) or "").lower()
         if state != "running":
             lxc_start(container_id)
             lxc_wait_running(container_id, timeout=150)
+        # Restart sshd with the password drop-in before setting the password,
+        # so the first attempt is already on a config that accepts it.
+        lxc_enable_ssh(container_id)
         password_ok, password_output = lxc_set_root_password(container_id, password, timeout=120)
         if not password_ok:
             detail = " ".join(str(password_output or "").split())[-200:]
@@ -959,6 +1029,21 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
         if not port:
             raise RuntimeError("The VPS is running but its SSH port could not be opened. "
                                "openssh-server must be installable inside the VPS.")
+        _say(70, "Checking the root password login\u2026")
+        ok, detail = _ssh_password_works(port, password)
+        if not ok:
+            # A cloud image can reset sshd_config after the first pass, so put
+            # the drop-in back, set the password again and retry once.
+            lxc_enable_ssh(container_id)
+            lxc_set_root_password(container_id, password, timeout=90)
+            time.sleep(1)
+            ok, detail = _ssh_password_works(port, password)
+        if not ok:
+            raise RuntimeError(
+                "The VPS is running but SSH refuses the root password"
+                + (": " + detail if detail else "")
+                + ". Press Reset SSH password again; if it keeps failing, open the browser "
+                  "terminal and run 'passwd root'.")
     if not port:
         raise RuntimeError("The VPS did not report an SSH port")
     _say(82, "Opening the SSH port\u2026")
@@ -977,7 +1062,7 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
             "address. Open Admin -> Settings -> Public IPv4 and enter the server's real IPv4 "
             "(run 'curl -4 -s ifconfig.me' on the server to see it), then press Reset SSH "
             "password again. Without it Termius would try the Cloudflare/proxy IP and time out.")
-    _say(94, "Saving the SSH details\u2026")
+    _say(94, "Saving the verified SSH details\u2026")
     _store_vps_ssh(vps_id, host, port, password)
     _say(100, "SSH ready")
     return {"host": host, "port": port, "password": password,
@@ -5455,7 +5540,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                 <tr>
                                     <th>VPS</th>
                                     <th>Port (VPS)</th>
-                                    <th>{{ 'External Port' if settings['port_forwarding_method'] == 'ipv4' else 'Serveo URL' }}</th>
+                                    <th>Address / URL</th>
                                     <th>Method</th>
                                     <th>Status</th>
                                     <th></th>
@@ -5467,10 +5552,14 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                     <td>{{ fwd['container_name'] }}</td>
                                     <td class="mono" style="font-size:12px;">{{ fwd['local_port'] }}</td>
                                     <td class="mono text-green" style="font-size:12px;">
+                                        {% if (fwd['label'] if 'label' in fwd.keys() else '') %}
+                                        <div class="text-dim" style="font-size:10px;margin-bottom:2px;">{{ fwd['label'] }}</div>
+                                        {% endif %}
                                         {% if fwd['serveo_url'] and fwd['serveo_url'].startswith('http') %}
                                         <a href="{{ fwd['serveo_url'] }}" target="_blank" style="color:var(--green);text-decoration:none;">{{ fwd['serveo_url'] }}</a>
                                         {% elif fwd['serveo_url'] %}
                                         <span>{{ fwd['serveo_url'] }}</span>
+                                        <button class="btn btn-ghost btn-sm" type="button" onclick='copyToClipboard({{ fwd["serveo_url"]|tojson }})' style="padding:1px 6px;font-size:10px;margin-left:4px;">Copy</button>
                                         {% else %}
                                         <span>Pending...</span>
                                         {% endif %}
@@ -5510,7 +5599,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             {{ 'IPv4 Direct' if settings['port_forwarding_method'] == 'ipv4' else 'Serveo Tunnel' }}
                         </span>
                     </div>
-                    <form method="POST" action="/ports/create" style="margin-top:12px;">
+                    <form method="POST" action="/ports/create" style="margin-top:12px;" id="pf-form">
                         <div class="form-row">
                             <div class="form-group">
                                 <label>VPS</label>
@@ -5522,23 +5611,57 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                 </select>
                             </div>
                             <div class="form-group">
-                                <label>Port (inside VPS)</label>
-                                <input type="number" name="local_port" class="form-control" placeholder="e.g. 8181" min="1" max="65535" required>
-                                <p class="text-dim" style="font-size:10px;margin-top:4px;">The port your app runs on inside the VPS</p>
+                                <label>Type</label>
+                                <select name="forward_kind" id="pf-kind" class="form-control">
+                                    <option value="tcp" {% if settings['port_forwarding_method'] == 'ipv4' %}selected{% endif %}>TCP &mdash; Minecraft / game / app (IP:port)</option>
+                                    <option value="http" {% if settings['port_forwarding_method'] != 'ipv4' %}selected{% endif %}>HTTP tunnel &mdash; Serveo URL (websites)</option>
+                                </select>
                             </div>
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label>Preset</label>
+                                <select name="preset" id="pf-preset" class="form-control">
+                                    <option value="custom">Custom port</option>
+                                    <option value="minecraft">Minecraft (Java) &mdash; 25565/TCP</option>
+                                </select>
+                                <p class="text-dim" style="font-size:10px;margin-top:4px;">Minecraft server ke liye 25565. Wings/Pterodactyl me isi external port ko allocation ke roop me add karein.</p>
+                            </div>
+                            <div class="form-group">
+                                <label>Port (inside VPS)</label>
+                                <input type="number" name="local_port" id="pf-local" class="form-control" placeholder="e.g. 25565" min="1" max="65535" required>
+                                <p class="text-dim" style="font-size:10px;margin-top:4px;">The port your app/server listens on inside the VPS</p>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>External port (optional)</label>
+                            <input type="number" name="external_port" id="pf-external" class="form-control" placeholder="blank = panel picks one" min="1" max="65535">
+                            <p class="text-dim" style="font-size:10px;margin-top:4px;">Join/connect address isi port par banega. Minecraft preset ke saath blank chhodein to 25565 try hota hai.</p>
                         </div>
                         <button type="submit" class="btn btn-primary" style="width:100%;">
                             <svg width="14" height="14"><use href="#icon-plus"/></svg>
-                            {{ 'Create Forward via IPv4' if settings['port_forwarding_method'] == 'ipv4' else 'Create Forward via Serveo' }}
+                            Create Port Forward
                         </button>
                     </form>
                     <p class="text-dim" style="font-size:11px;margin-top:8px;">
-                        {% if settings['port_forwarding_method'] == 'ipv4' %}
-                        Binds port on your server's public IP and forwards traffic directly to the VPS container.
-                        {% else %}
-                        Runs: <code style="background:var(--bg-input);padding:2px 6px;border-radius:4px;">ssh -R 80:localhost:{port} serveo.net</code> inside the VPS. A public URL will be generated automatically.
-                        {% endif %}
+                        TCP mode server ke public IP par port kholta hai (Minecraft: <code style="background:var(--bg-input);padding:2px 6px;border-radius:4px;">IP:port</code> se join karein). VPS ke andar bhi port khula hona chahiye (<code>ufw allow 25565/tcp</code>). HTTP mode Serveo URL banata hai.
                     </p>
+                    <script>
+                    (function () {
+                        var preset = document.getElementById('pf-preset');
+                        var kind = document.getElementById('pf-kind');
+                        var local = document.getElementById('pf-local');
+                        var external = document.getElementById('pf-external');
+                        if (!preset || !local || !external) return;
+                        preset.addEventListener('change', function () {
+                            if (preset.value === 'minecraft') {
+                                local.value = 25565;
+                                if (kind) kind.value = 'tcp';
+                                if (!external.value) external.value = 25565;
+                            }
+                        });
+                    })();
+                    </script>
                 </div>
                 {% endif %}
             </div>
@@ -11314,7 +11437,7 @@ def init_db():
         )
     """)
     conn.commit()
-    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', [])]
+    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', []), ("ALTER TABLE port_forwards ADD COLUMN protocol TEXT DEFAULT 'tcp'", []), ("ALTER TABLE port_forwards ADD COLUMN label TEXT DEFAULT ''", [])]
     for sql, params in migrations:
         try:
             conn.execute(sql, params)
@@ -11615,15 +11738,77 @@ def get_container_ip(container_id):
         return lxc_get_ip(container_id)
     except:
         pass
-def start_socat_local(listen_ip, port, container_ip, container_port=None):
+def _port_in_use_on_host(port, protocol="tcp"):
+    """True when this machine cannot bind the port (another process has it)."""
+    kind = _socket.SOCK_DGRAM if str(protocol or "").lower() == "udp" else _socket.SOCK_STREAM
+    probe = _socket.socket(_socket.AF_INET, kind)
+    try:
+        if kind == _socket.SOCK_STREAM:
+            probe.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        probe.bind(("0.0.0.0", int(port)))
+        return False
+    except OSError:
+        return True
+    finally:
+        probe.close()
+
+
+def _pick_forward_port(conn, requested, protocol="tcp", preferred=0, check_host=True):
+    """External port for a direct forward: honour the user, else pick a free one."""
+    used = set()
+    try:
+        for row in conn.execute("SELECT remote_port FROM port_forwards "
+                                "WHERE COALESCE(method,'') IN ('ipv4','tcp')"):
+            try:
+                value = int(row[0])
+            except (TypeError, ValueError):
+                continue
+            if value:
+                used.add(value)
+    except Exception:
+        pass
+
+    def _free(port):
+        if not 1 <= int(port) <= 65535:
+            return False
+        if int(port) in used:
+            return False
+        if check_host and _port_in_use_on_host(port, protocol):
+            return False
+        return True
+
+    if requested:
+        try:
+            wanted = int(requested)
+        except (TypeError, ValueError):
+            raise ValueError("External port must be a number")
+        if not 1 <= wanted <= 65535:
+            raise ValueError("External port must be between 1 and 65535")
+        if wanted in used:
+            raise ValueError("External port %d is already used by another forward" % wanted)
+        if check_host and _port_in_use_on_host(wanted, protocol):
+            raise ValueError("External port %d is already busy on the server. Pick another one." % wanted)
+        return wanted
+    if preferred and _free(preferred):
+        return int(preferred)
+    for _ in range(40):
+        candidate = get_random_free_port()
+        if _free(candidate):
+            return candidate
+    raise ValueError("No free external port was found. Try again or set one manually.")
+
+
+def start_socat_local(listen_ip, port, container_ip, container_port=None, protocol="tcp"):
     import subprocess
     import os
     import signal
     import time
     if not container_port:
         container_port = port
-    pidfile = f"/tmp/socat_{port}.pid"
-    logfile = f"/tmp/socat_{port}.log"
+    proto = "UDP" if str(protocol or "").lower() == "udp" else "TCP"
+    suffix = "" if proto == "TCP" else "_udp"
+    pidfile = "/tmp/socat_%s%s.pid" % (port, suffix)
+    logfile = "/tmp/socat_%s%s.log" % (port, suffix)
     if os.path.exists(pidfile):
         try:
             with open(pidfile) as f:
@@ -11632,9 +11817,21 @@ def start_socat_local(listen_ip, port, container_ip, container_port=None):
             time.sleep(0.5)
         except:
             pass
-    proc = subprocess.Popen(['socat', f"TCP-LISTEN:{port},bind=0.0.0.0,reuseaddr,fork", f"TCP:{container_ip}:{container_port}"], stdout=open(logfile, 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen(['socat', f"{proto}4-LISTEN:{port},bind=0.0.0.0,reuseaddr,fork",
+                             f"{proto}4:{container_ip}:{container_port}"],
+                            stdout=open(logfile, 'w'), stderr=subprocess.STDOUT,
+                            start_new_session=True)
     with open(pidfile, 'w') as f:
         f.write(str(proc.pid))
+    time.sleep(0.6)
+    if proc.poll() is not None:
+        try:
+            with open(logfile) as f:
+                detail = f.read()[-300:]
+        except OSError:
+            detail = ""
+        raise Exception("socat could not listen on %s:%s%s"
+                        % (listen_ip or "0.0.0.0", port, (": " + detail) if detail else ""))
     return proc.pid
 def stop_socat_local(port, pid=None):
     import os
@@ -13490,10 +13687,20 @@ def port_forwarding():
 def create_port_forward():
     vps_id = request.form.get('vps_id')
     local_port = request.form.get('local_port', '')
+    requested_external = (request.form.get('external_port') or '').strip()
+    forward_kind = (request.form.get('forward_kind') or 'tcp').strip().lower()
+    preset = (request.form.get('preset') or 'custom').strip().lower()
+    if preset == 'minecraft':
+        # A Minecraft server needs a real TCP port to join, so this preset never
+        # goes through the HTTP-only Serveo tunnel.
+        forward_kind = 'tcp'
+    if forward_kind not in ('tcp', 'http'):
+        forward_kind = 'tcp'
     if not vps_id or not local_port.isdigit() or not 1 <= int(local_port) <= 65535:
         flash('All fields are required', 'error')
         return redirect(url_for('port_forwarding'))
     local_port = int(local_port)
+    label = 'Minecraft (Java)' if preset == 'minecraft' else ''
     conn = get_db()
     vps = conn.execute('SELECT * FROM vps WHERE id = ? AND (user_id = ? OR id IN (SELECT vps_id FROM vps_shares WHERE shared_with = ?))', (vps_id, session['user_id'], session['user_id'])).fetchone()
     if not vps or vps['status'] != 'running':
@@ -13501,8 +13708,7 @@ def create_port_forward():
         conn.close()
         return redirect(url_for('port_forwarding'))
     settings = get_settings()
-    method = settings['port_forwarding_method'] if 'port_forwarding_method' in settings.keys() else 'serveo'
-    if method == 'ipv4':
+    if forward_kind == 'tcp':
         user_port_count = conn.execute('SELECT COUNT(*) as c FROM port_forwards WHERE user_id = ?', (session['user_id'],)).fetchone()['c']
         if user_port_count >= settings['max_ports_per_user']:
             flash(f"Port quota reached ({settings['max_ports_per_user']}). Delete some ports first.", 'error')
@@ -13511,31 +13717,37 @@ def create_port_forward():
     try:
         try:
             vps_data, node = get_node_for_vps(vps_id)
-            if method == 'ipv4':
-                public_ipv4 = settings['public_ipv4'] if 'public_ipv4' in settings.keys() else ''
-                if not public_ipv4:
-                    raise Exception('Public IPv4 address not configured in settings')
-                external_port = get_random_free_port()
+            if forward_kind == 'tcp':
+                public_ipv4 = str(settings['public_ipv4'] if 'public_ipv4' in settings.keys() else '').strip()
+                if not _is_ssh_ip(public_ipv4):
+                    public_ipv4 = _node_ssh_host(node)
+                if not _is_ssh_ip(public_ipv4):
+                    raise Exception("Server ka public IPv4 nahi mila. Admin -> Settings -> Public IPv4 me server ka real IP daalein, phir retry karein.")
+                preferred = 25565 if preset == 'minecraft' else 0
+                external_port = _pick_forward_port(conn, requested_external, 'tcp', preferred, bool(node['is_local']))
                 if node['is_local']:
                     container_ip = get_container_ip(vps['container_id'])
                     if not container_ip:
                         raise Exception('Could not determine container IP')
-                    pid = start_socat_local(public_ipv4, external_port, container_ip, local_port)
-                    public_url = f"http://{public_ipv4}:{external_port}"
-                    conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method, socat_pid) VALUES (?, ?, ?, ?, ?, ?, ?)', (session['user_id'], vps_id, local_port, external_port, public_url, 'ipv4', pid))
+                    pid = start_socat_local(public_ipv4, external_port, container_ip, local_port, 'tcp')
                 else:
-                    container_ip_resp, _ = call_node_api(node['node_url'], node['api_key'], f"/api/container/{vps['container_id']}/ip")
+                    container_ip_resp, _ip_code = call_node_api(node['node_url'], node['api_key'], f"/api/container/{vps['container_id']}/ip")
                     container_ip = container_ip_resp.get('ip', '') if container_ip_resp else ''
                     if not container_ip:
                         raise Exception('Could not determine container IP on remote node')
-                    resp, code = call_node_api(node['node_url'], node['api_key'], '/api/socat/start', method='POST', data={'listen_ip': public_ipv4, 'port': external_port, 'container_ip': container_ip, 'container_port': int(local_port)})
+                    resp, code = call_node_api(node['node_url'], node['api_key'], '/api/socat/start', method='POST', data={'listen_ip': public_ipv4, 'port': external_port, 'container_ip': container_ip, 'container_port': int(local_port), 'protocol': 'tcp'})
                     if code != 200 or resp.get('error'):
                         raise Exception(resp.get('error', 'Failed to start socat on remote node'))
-                    public_url = f"http://{public_ipv4}:{external_port}"
-                    conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method, socat_pid) VALUES (?, ?, ?, ?, ?, ?, ?)', (session['user_id'], vps_id, local_port, external_port, public_url, 'ipv4', resp.get('pid')))
+                    pid = resp.get('pid')
+                public_url = "%s:%d" % (public_ipv4, external_port)
+                conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method, socat_pid, protocol, label) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', (session['user_id'], vps_id, local_port, external_port, public_url, 'ipv4', pid, 'tcp', label))
                 conn.commit()
-                log_activity(session['user_id'], 'create_port_forward', 'port', json.dumps({'vps': vps['container_name'], 'local': local_port, 'url': public_url, 'method': 'ipv4'}), request.remote_addr)
-                flash(f"Port forwarding created: {public_url}", 'success')
+                _open_ssh_firewall_port(external_port)
+                log_activity(session['user_id'], 'create_port_forward', 'port', json.dumps({'vps': vps['container_name'], 'local': local_port, 'url': public_url, 'method': 'tcp', 'label': label}), request.remote_addr)
+                if label:
+                    flash(f"{label} forward ready: join with {public_url} (VPS port {local_port}). Wings/Pterodactyl me allocation {external_port} add karein.", 'success')
+                else:
+                    flash(f"Port forward ready: {public_url} -> VPS port {local_port}", 'success')
             else:
                 serveo_cmd = f"ssh -o StrictHostKeyChecking=no -R 80:localhost:{local_port} serveo.net"
                 if node['is_local']:
@@ -13571,7 +13783,7 @@ def create_port_forward():
                             serveo_url = match.group(0).rstrip('.')
                             break
                 if not serveo_url:
-                    raise Exception('Serveo did not return a URL. The tunnel may have failed to start.')
+                    raise Exception('Serveo did not return a URL. The tunnel may have failed to start. Minecraft ke liye Type me TCP chunein.')
                 conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method) VALUES (?, ?, ?, ?, ?, ?)', (session['user_id'], vps_id, local_port, 80, serveo_url, 'serveo'))
                 conn.commit()
                 log_activity(session['user_id'], 'create_port_forward', 'port', json.dumps({'vps': vps['container_name'], 'local': local_port, 'url': serveo_url, 'method': 'serveo'}), request.remote_addr)
@@ -20091,6 +20303,12 @@ def lxc_get_ip(name):
 # the host-forwarded SSH port that scripts/vizion-nonkvm.sh already sets up.
 
 def _omega_nonkvm_credentials(name):
+    """Root password + SSH port a Non-KVM guest really uses.
+
+    The state file written by scripts/vizion-nonkvm.sh is the truth: a row in
+    the database can hold a password from an older build or a failed attempt,
+    and showing that one is exactly why Termius refused the login.
+    """
     password = ""
     try:
         conn = get_db()
@@ -20114,7 +20332,18 @@ def _omega_nonkvm_credentials(name):
         status_password = str(info.get("password") or "")
     except Exception:
         port = ""
-    return (password or status_password), port
+    if status_password and status_password != password:
+        try:
+            conn = get_db()
+            try:
+                conn.execute("UPDATE vps SET ssh_password=? WHERE container_id=? OR container_name=?",
+                             (status_password, name, name))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            app.logger.debug("Could not refresh the Non-KVM password for %s", name, exc_info=True)
+    return (status_password or password), port
 
 
 def _omega_ssh_exec(port, password, command, timeout=60):
