@@ -622,12 +622,110 @@ def nonkvm_container_api():
 
 
 # ---------------------------------------------------------------------------
+# Public address reported to the panel
+# ---------------------------------------------------------------------------
+# The panel must not hand out the proxy IP its own domain resolves to
+# (Cloudflare answers 172.67.x.x / 104.16.x.x) because those never forward an
+# SSH port. The node answers with the IPv4 it really sends packets from.
+_PUBLIC_IP_CACHE = {'at': 0.0, 'ip': ''}
+_LOCAL_IPV4_NETS = (
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+    '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
+    '224.0.0.0/4', '240.0.0.0/4',
+)
+_PROXY_IPV4_NETS = (
+    '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '104.16.0.0/13',
+    '104.24.0.0/14', '108.162.192.0/18', '131.0.72.0/22', '141.101.64.0/18',
+    '162.158.0.0/15', '172.64.0.0/13', '173.245.48.0/20', '188.114.96.0/20',
+    '190.93.240.0/20', '197.234.240.0/22', '198.41.128.0/17',
+)
+
+
+def _ssh_usable_ipv4(value):
+    import ipaddress
+    text = str(value or '').strip()
+    if not re.fullmatch(r'\d{1,3}(?:\.\d{1,3}){3}', text):
+        return ''
+    try:
+        addr = ipaddress.ip_address(text)
+        # Explicit ranges only; Python 3.13 also calls 203.0.113.0/24 private.
+        for net in _LOCAL_IPV4_NETS + _PROXY_IPV4_NETS:
+            if addr in ipaddress.ip_network(net):
+                return ''
+    except ValueError:
+        return ''
+    return text
+
+
+def node_public_ipv4(force=False):
+    now = time.time()
+    if not force and _PUBLIC_IP_CACHE['ip'] and now - _PUBLIC_IP_CACHE['at'] < 600:
+        return _PUBLIC_IP_CACHE['ip']
+    if not force and not _PUBLIC_IP_CACHE['ip'] and now - _PUBLIC_IP_CACHE['at'] < 30:
+        return ''
+    candidates = []
+    try:
+        import socket as _socket
+    except Exception:
+        _socket = None
+    try:
+        proc = subprocess.run(['ip', '-4', 'route', 'get', '1.1.1.1'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=5)
+        match = re.search(r'\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})', proc.stdout or '')
+        if match:
+            candidates.append(match.group(1))
+    except Exception:
+        pass
+    if _socket is not None:
+        try:
+            probe = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            try:
+                probe.connect(('1.1.1.1', 53))
+                candidates.append(probe.getsockname()[0])
+            finally:
+                probe.close()
+        except Exception:
+            pass
+    import urllib.request as _urlreq
+    for url in ('https://api.ipify.org', 'https://ifconfig.me/ip', 'https://icanhazip.com'):
+        if any(_ssh_usable_ipv4(item) for item in candidates):
+            break
+        try:
+            req = _urlreq.Request(url, headers={'User-Agent': 'curl/8.5.0'})
+            with _urlreq.urlopen(req, timeout=5) as resp:
+                candidates.append(resp.read(64).decode('utf-8', 'ignore').strip())
+        except Exception:
+            continue
+    for value in candidates:
+        usable = _ssh_usable_ipv4(value)
+        if usable:
+            _PUBLIC_IP_CACHE.update({'at': now, 'ip': usable})
+            return usable
+    _PUBLIC_IP_CACHE.update({'at': now, 'ip': ''})
+    return ''
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
 @app.route('/api/health')
 def health():
     return jsonify({'status': 'ok'})
+
+
+@app.route('/api/netinfo')
+@require_api_key
+def netinfo():
+    """Where SSH clients should connect: never the proxied panel hostname."""
+    import platform
+    try:
+        hostname = platform.node()
+    except Exception:
+        hostname = ''
+    return jsonify({'status': 'ok', 'hostname': hostname,
+                    'public_ipv4': node_public_ipv4()})
 
 
 @app.route('/api/debug/lxc_attach', methods=['POST'])

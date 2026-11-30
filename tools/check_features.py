@@ -1034,7 +1034,7 @@ check("vps_types exposes a non-KVM SSH repair call",
 
 app_src = _read("app.py")
 check("SSH setup can request a guest-side repair",
-      "def _provision_ssh_access(vps_id, repair=False)" in app_src
+      "def _provision_ssh_access(vps_id, repair=False, report=None)" in app_src
       and '_provision_ssh_access(vps_id, repair=True)' in app_src)
 check("SSH setup asks the remote node to repair too",
       '"repair": bool(repair)' in app_src)
@@ -1097,10 +1097,81 @@ check("SSH host resolves a hostname to its IP",
       and "getaddrinfo(host, None, _socket.AF_INET" in app_src)
 check("node SSH host prefers the configured public IPv4",
       'configured = str(settings["public_ipv4"] or "").strip()' in app_src
-      and "return _resolve_host_ip(host) or host" in app_src)
+      and "egress = _egress_ipv4()" in app_src)
 check("saved VPS rows are rewritten to IP addresses",
       "Could not rewrite SSH hosts to IP addresses" in app_src
-      and "UPDATE vps SET ssh_host=? WHERE id=?" in app_src)
+      and "UPDATE vps SET ssh_host=? WHERE id=?" in app_src
+      and "if not _new_host or not _is_ssh_ip(_new_host)" in app_src)
+
+# --- Section 23: proxy-proof SSH, async SSH setup, phone layout -------------
+check("a proxied address is never offered for SSH",
+      panel._is_ssh_ip("172.67.214.60") is False
+      and panel._is_ssh_ip("104.16.1.1") is False
+      and panel._is_ssh_ip("10.0.0.5") is False
+      and panel._is_ssh_ip("127.0.0.1") is False
+      and panel._is_ssh_ip("203.0.113.10") is True,
+      "%s/%s" % (panel._is_ssh_ip("172.67.214.60"), panel._is_ssh_ip("203.0.113.10")))
+check("a proxy IP is never stored as the SSH host",
+      panel._resolve_host_ip("172.67.214.60") == ""
+      and panel._resolve_host_ip("203.0.113.10") == "203.0.113.10", "")
+check("the panel asks the machine for its own public IPv4",
+      "def _egress_ipv4" in app_src and "_PROXY_IPV4_NETS" in app_src
+      and "https://api.ipify.org" in app_src, "")
+check("a remote node reports its own public IPv4",
+      "/api/netinfo" in node_src and "def node_public_ipv4" in node_src
+      and "_ssh_usable_ipv4" in node_src, "")
+check("SSH setup can explain a missing public IPv4",
+      "Public IPv4" in app_src and "Termius would try the Cloudflare/proxy IP" in app_src, "")
+
+# The SSH setup runs as a job so the browser never sits on a dead spinner.
+real_provision = panel._provision_ssh_access
+panel._provision_ssh_access = lambda vid, repair=False, report=None: {
+    "host": "203.0.113.10", "port": 22011, "password": "job-pass",
+    "command": "ssh root@203.0.113.10 -p 22011"}
+ssh_client = panel.app.test_client()
+with ssh_client.session_transaction() as ssh_sess:
+    ssh_sess["user_id"] = admin_id
+    ssh_sess["is_admin"] = True
+try:
+    started = ssh_client.post("/vps/%d/ssh-job" % ssh_vps_id,
+                              headers={"Accept": "application/json"})
+    ssh_job = started.get_json() or {}
+    deadline = time.time() + 15
+    ssh_row = None
+    while time.time() < deadline:
+        conn = panel.get_db()
+        ssh_row = conn.execute("SELECT * FROM vps_create_jobs WHERE id=?",
+                               (ssh_job.get("job_id") or 0,)).fetchone()
+        conn.close()
+        if ssh_row and ssh_row["status"] in ("done", "error"):
+            break
+        time.sleep(0.2)
+    ssh_api = ssh_client.get("/api/vps-create/%d" % (ssh_job.get("job_id") or 0))
+    ssh_creds = (ssh_api.get_json() or {}).get("credentials") or {}
+finally:
+    panel._provision_ssh_access = real_provision
+check("SSH setup starts a job instead of blocking the request",
+      started.status_code == 200 and bool(ssh_job.get("job_id")), str(ssh_job)[:160])
+check("the SSH job finishes with Termius credentials",
+      bool(ssh_row) and ssh_row["status"] == "done"
+      and ssh_creds.get("ssh_host") == "203.0.113.10"
+      and str(ssh_creds.get("ssh_port")) == "22011"
+      and ssh_creds.get("ssh_password") == "job-pass", str(ssh_creds)[:200])
+check("the SSH page uses the job endpoint",
+      "def _omega_start_ssh_job" in app_src
+      and "/vps/<int:vps_id>/ssh-job" in app_src
+      and 'class="js-ssh-job"' in app_src and "data-ssh-job-url" in app_src, "")
+check("the SSH dialog shows a real error, a Close button and a timeout",
+      "vizion-overlay-msg" in app_src and "SSH not ready" in app_src
+      and "Date.now() - startedAt > 600000" in app_src, "")
+
+# Phones: credentials stack, overlays scroll, the sidebar closes on a tap.
+check("phones get a usable panel layout",
+      ".cred-grid { grid-template-columns: 1fr !important; }" in app_src
+      and ".sidebar { width: min(84vw, 300px); }" in app_src
+      and "max-height: 88vh" in app_src, "")
+check("the mobile sidebar closes after a tap",
+      "closest('.sidebar a')" in app_src and "classList.remove('open')" in app_src, "")
 
 print()
 if failures:

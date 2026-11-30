@@ -470,24 +470,109 @@ def lxc_set_root_password(name, password, timeout=180):
     return fallback_code == 0, fallback_output or output
 
 _SSH_HOST_IP_CACHE = {}
+_SSH_EGRESS_CACHE = {"at": 0.0, "ip": ""}
+
+# A panel domain usually sits behind Cloudflare (or a similar HTTP proxy). DNS
+# for it answers with the proxy's IP (172.67.x.x, 104.16.x.x ...), and the proxy
+# only forwards HTTP(S) ports - so "ssh root@172.67.214.60 -p 22000" can never
+# connect, in Termius or anywhere else. SSH needs the machine's own IPv4.
+_PROXY_IPV4_NETS = (
+    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13",
+    "104.24.0.0/14", "108.162.192.0/18", "131.0.72.0/22", "141.101.64.0/18",
+    "162.158.0.0/15", "172.64.0.0/13", "173.245.48.0/20", "188.114.96.0/20",
+    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17",
+)
+_SSH_REJECT_NETS = ("100.64.0.0/10",)
+_LOCAL_IPV4_NETS = (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "224.0.0.0/4", "240.0.0.0/4",
+)
 
 
 def _is_ipv4(value):
     return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", str(value or "").strip()))
 
 
-def _resolve_host_ip(host):
-    """IPv4 for a hostname, so SSH details never show a panel domain.
+def _is_ssh_ip(value):
+    """True when an IPv4 can really accept a forwarded SSH port."""
+    text = str(value or "").strip()
+    if not _is_ipv4(text):
+        return False
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(text)
+        # Explicit ranges only: Python 3.13 marks the documentation ranges
+        # (203.0.113.0/24 etc.) private too, and those are valid test addresses.
+        for net in _LOCAL_IPV4_NETS + _PROXY_IPV4_NETS:
+            if addr in ipaddress.ip_network(net):
+                return False
+    except ValueError:
+        return False
+    return True
 
-    A panel domain is often proxied (Cloudflare and friends) or load balanced,
-    and those only forward HTTP ports - ``ssh root@panel.example -p 22xxx``
-    can never connect through them. The machine's own IP can.
+
+def _egress_ipv4(force=False):
+    """This machine's own public IPv4, never a proxy hop in front of it.
+
+    Asking the machine (route lookup, then an outbound socket, then an IP echo
+    service) is the only way to learn the address that really accepts a
+    forwarded SSH port. A cached value is reused so a page render stays fast.
+    """
+    now = time.time()
+    if not force and _SSH_EGRESS_CACHE["ip"] and now - _SSH_EGRESS_CACHE["at"] < 600:
+        return _SSH_EGRESS_CACHE["ip"]
+    if not force and not _SSH_EGRESS_CACHE["ip"] and now - _SSH_EGRESS_CACHE["at"] < 30:
+        return ""
+    candidates = []
+    try:
+        proc = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=5)
+        match = re.search(r"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})", proc.stdout or "")
+        if match:
+            candidates.append(match.group(1))
+    except Exception:
+        pass
+    try:
+        probe = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        try:
+            probe.connect(("1.1.1.1", 53))
+            candidates.append(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except Exception:
+        pass
+    import urllib.request as _urlreq
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"):
+        if any(_is_ssh_ip(item) for item in candidates):
+            break
+        try:
+            req = _urlreq.Request(url, headers={"User-Agent": "curl/8.5.0"})
+            with _urlreq.urlopen(req, timeout=5) as resp:
+                candidates.append(resp.read(64).decode("utf-8", "ignore").strip())
+        except Exception:
+            continue
+    for value in candidates:
+        if _is_ssh_ip(value):
+            _SSH_EGRESS_CACHE.update({"at": now, "ip": value.strip()})
+            return value.strip()
+    _SSH_EGRESS_CACHE.update({"at": now, "ip": ""})
+    return ""
+
+
+def _resolve_host_ip(host):
+    """Usable IPv4 for a hostname, so SSH details never show a panel domain.
+
+    Returns "" when the hostname is a proxy (a Cloudflare IP cannot forward an
+    SSH port) or does not resolve at all; callers then fall back to the
+    machine's own egress address.
     """
     host = str(host or "").strip().strip("[]")
     if not host:
         return ""
     if _is_ipv4(host):
-        return host
+        return host if _is_ssh_ip(host) else ""
     now = time.time()
     cached = _SSH_HOST_IP_CACHE.get(host)
     if cached and now - cached[0] < 300:
@@ -497,6 +582,8 @@ def _resolve_host_ip(host):
         ip = infos[0][4][0] if infos else ""
     except Exception:
         ip = ""
+    if not _is_ssh_ip(ip):
+        ip = ""
     _SSH_HOST_IP_CACHE[host] = (now, ip)
     return ip
 
@@ -504,6 +591,9 @@ def _resolve_host_ip(host):
 def _panel_public_host():
     """Host clients should use to reach this node; never a loopback address."""
     candidates = []
+    egress = _egress_ipv4()
+    if egress:
+        candidates.append(egress)
     try:
         settings = get_settings()
         if settings is not None:
@@ -667,26 +757,60 @@ def lxc_enable_ssh(name, timeout=120):
         pass
     return code == 0
 
+def _node_egress_ipv4(node):
+    """Ask a remote node agent for its own public IPv4 (never its proxy IP)."""
+    if node is None:
+        return ""
+    try:
+        url = str(node["node_url"] or "").strip()
+        key = str(node["api_key"] or "").strip()
+    except Exception:
+        return ""
+    if not url:
+        return ""
+    cache_key = "node:" + url
+    now = time.time()
+    cached = _SSH_HOST_IP_CACHE.get(cache_key)
+    if cached and now - cached[0] < 600:
+        return cached[1]
+    ip = ""
+    try:
+        result, code = call_node_api(url, key, "/api/netinfo", method="GET", timeout=10)
+        if isinstance(result, dict):
+            ip = str(result.get("public_ipv4") or "").strip()
+    except Exception:
+        ip = ""
+    ip = ip if _is_ssh_ip(ip) else ""
+    _SSH_HOST_IP_CACHE[cache_key] = (now, ip)
+    return ip
+
+
 def _node_ssh_host(node):
     """Public IP a client should use for a node's forwarded SSH ports.
 
     The IP is used instead of the node's panel domain: SSH on a forwarded port
     bypasses any HTTP proxy in front of that domain, so a client has to reach
     the machine itself. Admin -> Settings -> Public IPv4 overrides the lookup.
+    An empty result means "no address that can accept SSH was found", and the
+    caller reports that instead of handing out a proxy IP that cannot work.
     """
     try:
         is_local = node is None or bool(node["is_local"])
     except Exception:
         is_local = True
     if is_local:
+        configured = ""
         try:
             settings = get_settings()
             if settings is not None and "public_ipv4" in settings.keys():
                 configured = str(settings["public_ipv4"] or "").strip()
-                if _is_ipv4(configured):
-                    return configured
         except Exception:
-            pass
+            configured = ""
+        if _is_ssh_ip(configured):
+            return configured
+        egress = _egress_ipv4()
+        if egress:
+            return egress
     if node is not None:
         try:
             raw = str(node["node_url"] or "").strip()
@@ -697,9 +821,19 @@ def _node_ssh_host(node):
             parsed = urlparse(raw if "://" in raw else "http://" + raw)
             host = (parsed.hostname or "").strip()
             if host and host not in ("127.0.0.1", "localhost", "0.0.0.0", "::1"):
-                return _resolve_host_ip(host) or host
+                if _is_ssh_ip(host):
+                    return host
+                resolved = _resolve_host_ip(host)
+                if resolved:
+                    return resolved
+                remote_ip = _node_egress_ipv4(node)
+                if remote_ip:
+                    return remote_ip
     fallback = _panel_public_host()
-    return _resolve_host_ip(fallback) or fallback
+    usable = _resolve_host_ip(fallback)
+    if usable:
+        return usable
+    return _egress_ipv4()
 
 def _open_ssh_firewall_port(port):
     """Let Termius reach a forwarded port on hosts that run ufw."""
@@ -721,6 +855,11 @@ def _open_ssh_firewall_port(port):
 
 def _store_vps_ssh(vps_id, host, port, password=None):
     """Remember the direct SSH endpoint; never wipe a known password."""
+    host = str(host or "").strip()
+    if host and not _is_ssh_ip(host):
+        # A proxy/loopback address can never accept the VPS port: keep whatever
+        # old (working) IP the row already has instead of overwriting it.
+        host = ""
     conn = get_db()
     try:
         conn.execute(
@@ -732,16 +871,27 @@ def _store_vps_ssh(vps_id, host, port, password=None):
     finally:
         conn.close()
 
-def _provision_ssh_access(vps_id, repair=False):
+def _provision_ssh_access(vps_id, repair=False, report=None):
     """Give a VPS a real host:port + root password for Termius/ssh.
 
     Stores what it finds on the VPS row and returns
     ``{"host", "port", "password", "command"}``. Raises RuntimeError with a
-    user-facing reason when plain SSH cannot be prepared.
+    user-facing reason when plain SSH cannot be prepared. ``report(percent,
+    message)`` lets the background job show real steps instead of a spinner
+    that never ends.
     """
+    def _say(progress, message):
+        if report is None:
+            return
+        try:
+            report(progress, message)
+        except Exception:
+            app.logger.debug("SSH progress hook failed", exc_info=True)
+
     vps, node = get_node_for_vps(vps_id)
     if not vps:
         raise RuntimeError("VPS was not found")
+    _say(12, "Checking the VPS state\u2026")
     container_id = str(vps["container_id"] or "").strip()
     if not container_id:
         raise RuntimeError("This VPS has no instance yet")
@@ -750,6 +900,7 @@ def _provision_ssh_access(vps_id, repair=False):
         raise RuntimeError("This is a KVM guest without the panel agent, so plain SSH cannot be "
                            "prepared automatically. Use the SSHX browser terminal instead.")
     password = str(vps["ssh_password"] or "").strip() or secrets.token_urlsafe(16)
+    _say(30, "Finding the server's real IP address\u2026")
     host = _node_ssh_host(node)
     port = 0
     if node is not None and not node["is_local"]:
@@ -810,8 +961,25 @@ def _provision_ssh_access(vps_id, repair=False):
                                "openssh-server must be installable inside the VPS.")
     if not port:
         raise RuntimeError("The VPS did not report an SSH port")
+    _say(82, "Opening the SSH port\u2026")
     _open_ssh_firewall_port(port)
+    if not _is_ssh_ip(host):
+        # Only this machine's own egress address is a safe last resort.
+        try:
+            local_node = node is None or bool(node["is_local"])
+        except Exception:
+            local_node = True
+        if local_node:
+            host = _egress_ipv4()
+    if not host or not _is_ssh_ip(host):
+        raise RuntimeError(
+            "The panel could not find this server's public IPv4, so it cannot show a working SSH "
+            "address. Open Admin -> Settings -> Public IPv4 and enter the server's real IPv4 "
+            "(run 'curl -4 -s ifconfig.me' on the server to see it), then press Reset SSH "
+            "password again. Without it Termius would try the Cloudflare/proxy IP and time out.")
+    _say(94, "Saving the SSH details\u2026")
     _store_vps_ssh(vps_id, host, port, password)
+    _say(100, "SSH ready")
     return {"host": host, "port": port, "password": password,
             "command": "ssh root@%s -p %s" % (host, port)}
 
@@ -3767,7 +3935,8 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Node: <strong>{{ node_name or 'not assigned' }}</strong></p>
                             {% if vps['ssh_host'] and vps['ssh_port'] %}
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Use these details in Termius, PuTTY or any SSH client.</p>
-                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Termius me <strong>Host</strong> me yahi IP daalein (panel domain nahi chalta) aur <strong>Port</strong> me yahi number &mdash; server port 22 par SSH nahi sun raha.</p>
+                            <div class="cred-grid">
                                 <div><div class="text-dim" style="font-size:11px;">Host / IP</div><code>{{ vps['ssh_host'] }}</code></div>
                                 <div><div class="text-dim" style="font-size:11px;">Port</div><code>{{ vps['ssh_port'] }}</code></div>
                                 <div><div class="text-dim" style="font-size:11px;">Username</div><code>root</code></div>
@@ -3779,7 +3948,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
                             {% endif %}
                             <p class="text-dim" style="font-size:11px;margin:0 0 8px;">SSH connect na ho to 2&ndash;5 minute baad retry karein (naya VPS boot ho raha hota hai). Phir bhi fail ho to neeche se password reset karein &mdash; yeh guest ka SSH password-login dobara set karta hai.</p>
-                            <form method="POST" action="{{ url_for('admin_vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
+                            <form method="POST" class="js-ssh-job" data-ssh-job-url="/admin/vps/{{ vps['id'] }}/ssh-job" action="{{ url_for('admin_vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
                             </form>
                             <div class="card-title">
@@ -4399,7 +4568,8 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Node: <strong>{{ node_name or 'not assigned' }}</strong></p>
                             {% if vps['ssh_host'] and vps['ssh_port'] %}
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Use these details in Termius, PuTTY or any SSH client.</p>
-                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Termius me <strong>Host</strong> me yahi IP daalein (panel domain nahi chalta) aur <strong>Port</strong> me yahi number &mdash; server port 22 par SSH nahi sun raha.</p>
+                            <div class="cred-grid">
                                 <div><div class="text-dim" style="font-size:11px;">Host / IP</div><code>{{ vps['ssh_host'] }}</code></div>
                                 <div><div class="text-dim" style="font-size:11px;">Port</div><code>{{ vps['ssh_port'] }}</code></div>
                                 <div><div class="text-dim" style="font-size:11px;">Username</div><code>root</code></div>
@@ -4411,7 +4581,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
                             {% endif %}
                             <p class="text-dim" style="font-size:11px;margin:0 0 8px;">SSH connect na ho to 2&ndash;5 minute baad retry karein (naya VPS boot ho raha hota hai). Phir bhi fail ho to neeche se password reset karein &mdash; yeh guest ka SSH password-login dobara set karta hai.</p>
-                            <form method="POST" action="{{ url_for('vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
+                            <form method="POST" class="js-ssh-job" data-ssh-job-url="/vps/{{ vps['id'] }}/ssh-job" action="{{ url_for('vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
                             </form>
                             <div class="card-title">
@@ -10345,6 +10515,133 @@ tr:hover td {
 @media (max-width: 768px) {
     .detail-grid { grid-template-columns: 1fr !important; }
 }
+
+/* ===== Termius credentials grid ===== */
+.cred-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.cred-grid code {
+    display: block;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    padding: 3px 6px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    font-size: 12px;
+}
+
+/* ===== SSH (Termius) preparation overlay ===== */
+.vizion-overlay {
+    position: fixed; inset: 0; z-index: 99998;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+    background: rgba(5, 7, 14, 0.8);
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+}
+.vizion-overlay.show { opacity: 1; pointer-events: auto; }
+.vizion-overlay-card {
+    width: min(430px, 100%);
+    max-height: min(88vh, 720px);
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 24px 20px; border-radius: 18px; text-align: center;
+    background: var(--bg-card); border: 1px solid var(--border);
+    color: var(--text); box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+}
+.vizion-overlay-card h4 { margin: 14px 0 6px; font-size: 17px; }
+.vizion-overlay-step {
+    margin: 0 0 14px; font-size: 12.5px; color: var(--text-muted);
+    min-height: 18px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.vizion-overlay-spin {
+    width: 62px; height: 62px; margin: 0 auto; border-radius: 50%;
+    border: 4px solid rgba(168, 85, 247, 0.2); border-top-color: var(--accent);
+    animation: vizion-spin 1s linear infinite;
+}
+@keyframes vizion-spin { to { transform: rotate(360deg); } }
+.vizion-overlay.done .vizion-overlay-spin {
+    animation: none; border-color: var(--green); border-top-color: var(--green);
+}
+.vizion-overlay.error .vizion-overlay-spin {
+    animation: none; border-color: var(--red); border-top-color: var(--red);
+}
+.vizion-overlay-bar {
+    height: 7px; border-radius: 99px; background: rgba(255, 255, 255, 0.09);
+    overflow: hidden; margin: 0 0 10px;
+}
+.vizion-overlay-bar i {
+    display: block; height: 100%; width: 6%; border-radius: 99px;
+    background: linear-gradient(90deg, #22d3ee, #a855f7);
+    transition: width 0.6s ease;
+}
+.vizion-ssh-creds { display: none; gap: 6px; flex-direction: column; text-align: left; margin: 8px 0; }
+.vizion-overlay.done .vizion-ssh-creds { display: flex; }
+.vizion-cred { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.vizion-cred > span { color: var(--text-muted); min-width: 62px; }
+.vizion-cred code {
+    flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word;
+    background: rgba(0, 0, 0, 0.35); padding: 4px 8px; border-radius: 8px;
+    font-family: 'JetBrains Mono', monospace; font-size: 12px;
+}
+.vizion-cred > button {
+    padding: 5px 9px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg-hover); color: var(--text); font-size: 11px; cursor: pointer;
+}
+.vizion-overlay-msg {
+    display: none; margin: 10px 0 0; padding: 10px; border-radius: 10px;
+    background: rgba(255, 100, 124, 0.12); border: 1px solid rgba(255, 100, 124, 0.4);
+    color: #ffb3c1; font-size: 12px; text-align: left;
+    max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.vizion-overlay-close {
+    display: none; width: 100%; margin-top: 12px; padding: 11px;
+    border-radius: 11px; border: 1px solid var(--border);
+    background: var(--bg-hover); color: var(--text); font-weight: 600; cursor: pointer;
+}
+
+/* ===== Phone layout fixes ===== */
+@media (max-width: 768px) {
+    .main-content { overflow-x: clip; }
+    .page { min-width: 0; }
+    .card { min-width: 0; }
+    .sidebar { width: min(84vw, 300px); }
+    .sidebar-link { padding: 11px 18px; }
+    .topbar-title {
+        max-width: 48vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .cred-grid { grid-template-columns: 1fr !important; }
+    .ssh-box { white-space: normal; overflow-wrap: anywhere; }
+    .vps-actions { flex-wrap: wrap; }
+    .page-header .btn, .vps-actions .btn { flex: 1 1 auto; }
+    input:not([type="checkbox"]):not([type="radio"]),
+    select, textarea { font-size: 16px; }
+    .btn, button { min-height: 40px; }
+    .table-wrap { -webkit-overflow-scrolling: touch; }
+    #omega-create-progress .ocp-card,
+    #omega-create-overlay .oco-card,
+    .omega-action-overlay .oao-card,
+    .vizion-overlay-card {
+        max-height: 88vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+        padding: 22px 16px;
+    }
+    .ocp-cred-row { flex-wrap: wrap; }
+    .ocp-cred-row code { min-width: 0; }
+    .modal-box, .modal-content { max-height: 88vh; overflow-y: auto; }
+}
+
+@media (max-width: 480px) {
+    .page { padding: 12px; }
+    .topbar { padding: 0 10px; }
+    .topbar-title { max-width: 42vw; font-size: 13px; }
+    .stat-cards { grid-template-columns: 1fr 1fr; gap: 8px; }
+    .welcome-banner { flex-direction: column; align-items: flex-start; gap: 8px; padding: 18px; }
+    .welcome-banner .btn { width: 100%; }
+    .vizion-overlay-card { border-radius: 14px; padding: 18px 14px; }
+    .cred-grid { gap: 6px; }
+}
 """
 EMBEDDED_JS = """function getTheme() {
     return localStorage.getItem('theme') || 'dark';
@@ -10468,6 +10765,199 @@ function populateEditModal(id, name, hostname, nodeUrl, apiKey, maxVps, isLocal)
     if (extraFields) { extraFields.style.display = isLocal ? 'none' : ''; }
     openModal('editNodeModal');
 }
+
+/* ---- SSH (Termius) preparation: real progress, real result, real error ---- */
+(function () {
+    if (window.__vizionSshJob) return;
+    window.__vizionSshJob = true;
+    var box = null, timer = null, done = false, startedAt = 0;
+
+    function copyValue(text, btn) {
+        var flash = function () {
+            if (!btn) return;
+            var old = btn.textContent;
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = old; }, 1200);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(String(text || '')).then(flash, function () {});
+        }
+    }
+
+    function ensure() {
+        if (box && document.body.contains(box)) return box;
+        box = document.createElement('div');
+        box.id = 'vizion-ssh-overlay';
+        box.className = 'vizion-overlay';
+        box.innerHTML = '<div class="vizion-overlay-card">' +
+            '<div class="vizion-overlay-spin"></div>' +
+            '<h4>Preparing SSH access\u2026</h4>' +
+            '<p class="vizion-overlay-step">Starting\u2026</p>' +
+            '<div class="vizion-overlay-bar"><i></i></div>' +
+            '<div class="vizion-ssh-creds"></div>' +
+            '<div class="vizion-overlay-msg"></div>' +
+            '<button type="button" class="vizion-overlay-close">Close</button>' +
+            '</div>';
+        document.body.appendChild(box);
+        box.querySelector('.vizion-overlay-close').addEventListener('click', hide);
+        return box;
+    }
+
+    function show() {
+        var el = ensure();
+        done = false;
+        el.className = 'vizion-overlay';
+        el.querySelector('h4').textContent = 'Preparing SSH access\u2026';
+        el.querySelector('.vizion-overlay-step').textContent = 'Starting\u2026';
+        el.querySelector('.vizion-overlay-bar i').style.width = '8%';
+        el.querySelector('.vizion-ssh-creds').innerHTML = '';
+        var msg = el.querySelector('.vizion-overlay-msg');
+        msg.style.display = 'none';
+        msg.textContent = '';
+        el.querySelector('.vizion-overlay-close').style.display = 'none';
+        requestAnimationFrame(function () { el.classList.add('show'); });
+    }
+
+    function hide() {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (box) box.classList.remove('show');
+    }
+
+    function addCred(el, label, value) {
+        if (!value) return;
+        var row = document.createElement('div');
+        row.className = 'vizion-cred';
+        var key = document.createElement('span');
+        key.textContent = label;
+        var code = document.createElement('code');
+        code.textContent = value;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Copy';
+        btn.addEventListener('click', function () { copyValue(value, btn); });
+        row.appendChild(key);
+        row.appendChild(code);
+        row.appendChild(btn);
+        el.querySelector('.vizion-ssh-creds').appendChild(row);
+    }
+
+    function fail(message, detail) {
+        var el = ensure();
+        done = true;
+        el.classList.add('error');
+        el.querySelector('h4').textContent = 'SSH not ready';
+        el.querySelector('.vizion-overlay-step').textContent =
+            message || 'The panel could not prepare SSH.';
+        el.querySelector('.vizion-overlay-bar i').style.width = '100%';
+        var msg = el.querySelector('.vizion-overlay-msg');
+        if (detail && detail !== message) {
+            msg.textContent = detail;
+            msg.style.display = 'block';
+        }
+        var close = el.querySelector('.vizion-overlay-close');
+        close.style.display = 'block';
+        close.textContent = 'Close';
+    }
+
+    function paint(job) {
+        var el = ensure();
+        var pct = Math.max(6, Math.min(100, job.progress || 0));
+        el.querySelector('.vizion-overlay-bar i').style.width = pct + '%';
+        if (job.message) el.querySelector('.vizion-overlay-step').textContent = job.message;
+        if (job.status === 'done') {
+            done = true;
+            el.classList.add('done');
+            el.querySelector('h4').textContent = 'SSH ready \u2014 Termius details';
+            el.querySelector('.vizion-overlay-step').textContent =
+                'Host me yahi IP, port me yahi number aur user root daalein.';
+            el.querySelector('.vizion-overlay-bar i').style.width = '100%';
+            var creds = job.credentials || {};
+            el.querySelector('.vizion-ssh-creds').innerHTML = '';
+            addCred(el, 'Host', creds.ssh_host || '');
+            addCred(el, 'Port', creds.ssh_port || '');
+            addCred(el, 'User', creds.ssh_user || 'root');
+            addCred(el, 'Password', creds.ssh_password || '');
+            addCred(el, 'Command', creds.ssh_command || '');
+            var close = el.querySelector('.vizion-overlay-close');
+            close.style.display = 'block';
+            close.textContent = 'Close';
+            return;
+        }
+        if (job.status === 'error') {
+            fail(job.message || 'SSH could not be prepared.', job.error || job.message || '');
+        }
+    }
+
+    function poll(id) {
+        fetch('/api/vps-create/' + id, {
+            headers: { 'Accept': 'application/json', 'X-Omega-Job': '1' },
+            cache: 'no-store'
+        }).then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        }).then(function (job) {
+            if (done) return;
+            paint(job);
+            if (done) return;
+            if (Date.now() - startedAt > 600000) {
+                fail('SSH setup took longer than 10 minutes. The job keeps running in the ' +
+                     'background \u2014 reload this page in a minute.', '');
+                return;
+            }
+            timer = setTimeout(function () { poll(id); }, 1500);
+        }).catch(function () {
+            if (done) return;
+            timer = setTimeout(function () { poll(id); }, 2500);
+        });
+    }
+
+    document.addEventListener('click', function (ev) {
+        var btn = ev.target && ev.target.closest
+            ? ev.target.closest('form.js-ssh-job button[type="submit"]') : null;
+        if (!btn) return;
+        var form = btn.closest('form');
+        var url = form && form.getAttribute('data-ssh-job-url');
+        if (!url) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        btn.disabled = true;
+        startedAt = Date.now();
+        show();
+        fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Accept': 'application/json', 'X-Omega-Async': '1', 'X-Omega-Job': '1' }
+        }).then(function (r) {
+            return r.json().then(function (data) {
+                if (!r.ok || !data.job_id) throw new Error(data.error || ('HTTP ' + r.status));
+                poll(data.job_id);
+            });
+        }).catch(function (err) {
+            fail(String(err && err.message ? err.message : err), '');
+        }).then(function () {
+            setTimeout(function () { btn.disabled = false; }, 1500);
+        });
+    }, true);
+})();
+
+/* ---- phones: close the sidebar after a tap, drop stale overlays ---------- */
+(function () {
+    document.addEventListener('click', function (ev) {
+        var link = ev.target && ev.target.closest ? ev.target.closest('.sidebar a') : null;
+        if (!link) return;
+        var side = document.querySelector('.sidebar');
+        if (side) side.classList.remove('open');
+        var shade = document.querySelector('.sidebar-overlay');
+        if (shade) shade.classList.remove('active');
+    }, true);
+    window.addEventListener('pageshow', function (ev) {
+        if (!ev.persisted) return;
+        ['omega-action-overlay', 'omega-sshx-overlay', 'vizion-ssh-overlay'].forEach(function (id) {
+            var el = document.getElementById(id);
+            if (el) el.classList.remove('show');
+        });
+    });
+})();
 """
 from jinja2 import DictLoader
 app.jinja_loader = DictLoader(EMBEDDED_TEMPLATES)
@@ -10947,11 +11437,19 @@ def migrate_nodes():
     # connects. Old records created before this fix are rewritten once.
     try:
         for _row in conn.execute(
-                "SELECT id, ssh_host, ssh_command FROM vps "
-                "WHERE COALESCE(ssh_host,'') != ''").fetchall():
+                "SELECT v.id AS id, v.ssh_host AS ssh_host, v.ssh_command AS ssh_command, "
+                "COALESCE(n.node_url,'') AS node_url, COALESCE(n.is_local,1) AS is_local "
+                "FROM vps v LEFT JOIN nodes n ON n.id = v.node_id "
+                "WHERE COALESCE(v.ssh_host,'') != ''").fetchall():
             _old_host = str(_row["ssh_host"] or "").strip()
+            # Rows saved before this fix point at the panel domain or at the
+            # proxy IP it resolves to (172.67.x.x for Cloudflare); both refuse
+            # SSH. Rewrite them to the address that can really answer.
             _new_host = _resolve_host_ip(_old_host)
-            if not _new_host or _new_host == _old_host:
+            if not _new_host:
+                _new_host = _node_ssh_host({"node_url": _row["node_url"],
+                                            "is_local": _row["is_local"]})
+            if not _new_host or not _is_ssh_ip(_new_host) or _new_host == _old_host:
                 continue
             conn.execute("UPDATE vps SET ssh_host=? WHERE id=?", (_new_host, _row["id"]))
             _command = str(_row["ssh_command"] or "")
@@ -20204,6 +20702,105 @@ def omega_vps_sshx_job(vps_id):
 @login_required
 def omega_admin_vps_sshx_job(vps_id):
     return _omega_sshx_job_response(vps_id, admin_route=True)
+
+
+# --- SSH (Termius) setup as a background job --------------------------------
+# Preparing SSH can take minutes (starting a guest, repairing its sshd, asking
+# the node for the port). Doing that inside the POST left the browser spinning,
+# and behind Cloudflare the request died with a 524. The page now starts a job,
+# polls it for real steps, and always ends with the IP/port/password or a real
+# error and a Close button.
+
+
+def _omega_start_ssh_job(vps_row, owner_id, repair, base_url):
+    omega_create_jobs_schema()
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            """INSERT INTO vps_create_jobs(admin_id, user_id, vps_id, vps_type,
+                                           status, progress, message)
+               VALUES (?,?,?,?,?,?,?)""",
+            (owner_id, vps_row["user_id"], vps_row["id"], "ssh", "running", 6,
+             "Preparing SSH access\u2026"),
+        )
+        conn.commit()
+        job_id = cur.lastrowid
+    finally:
+        conn.close()
+
+    def worker():
+        with app.test_request_context("/", base_url=base_url):
+            try:
+                def report(progress, message):
+                    _omega_job_update(job_id, status="running", progress=int(progress),
+                                      message=str(message)[:300])
+
+                access = _provision_ssh_access(vps_row["id"], repair=bool(repair),
+                                               report=report)
+                result = {
+                    "ssh_host": access.get("host", ""),
+                    "ssh_port": str(access.get("port", "")),
+                    "ssh_user": "root",
+                    "ssh_password": access.get("password", ""),
+                    "ssh_command": access.get("command", ""),
+                }
+                conn = get_db()
+                try:
+                    row = conn.execute("SELECT ssh_command FROM vps WHERE id=?",
+                                       (int(vps_row["id"]),)).fetchone()
+                finally:
+                    conn.close()
+                stored = str((row["ssh_command"] if row is not None else "") or "")
+                if "sshx.io" in stored:
+                    result["sshx_link"] = stored.strip()
+                _omega_job_update(job_id, status="done", progress=100,
+                                  message="SSH is ready for Termius",
+                                  vps_id=vps_row["id"], result=json.dumps(result))
+                add_log("info", "SSH access ready for VPS %s: %s"
+                        % (vps_row["id"], result["ssh_command"]), "vps")
+            except Exception as exc:
+                app.logger.warning("SSH job %s failed: %s", job_id, exc)
+                _omega_job_update(job_id, status="error", message=str(exc)[:300],
+                                  error=str(exc)[:3000])
+
+    threading.Thread(target=worker, name="omega-ssh-%s" % job_id, daemon=True).start()
+    return job_id
+
+
+def _omega_ssh_job_response(vps_id):
+    vps, _node = get_node_for_vps(int(vps_id))
+    if not vps:
+        return jsonify({"error": "VPS not found"}), 404
+    is_owner = int(vps["user_id"]) == int(session["user_id"])
+    is_shared = False
+    if not is_owner:
+        conn = get_db()
+        try:
+            is_shared = bool(conn.execute(
+                "SELECT 1 FROM vps_shares WHERE vps_id = ? AND shared_with = ?",
+                (int(vps_id), int(session["user_id"]))).fetchone())
+        finally:
+            conn.close()
+    if not is_owner and not is_shared and not session.get("is_admin"):
+        return jsonify({"error": "Not allowed"}), 403
+    running = str(vps["status"] or "").strip().lower()
+    if running in ("suspended", "deleted", "expired"):
+        return jsonify({"error": "Start the VPS before preparing SSH."}), 400
+    base_url = ((_omega_settings_dict().get("panel_public_url") or request.url_root).rstrip("/"))
+    job_id = _omega_start_ssh_job(vps, session["user_id"], True, base_url)
+    return jsonify({"ok": True, "job_id": job_id})
+
+
+@app.route("/vps/<int:vps_id>/ssh-job", methods=["POST"])
+@login_required
+def omega_vps_ssh_job(vps_id):
+    return _omega_ssh_job_response(vps_id)
+
+
+@app.route("/admin/vps/<int:vps_id>/ssh-job", methods=["POST"])
+@admin_required
+def omega_admin_vps_ssh_job(vps_id):
+    return _omega_ssh_job_response(vps_id)
 
 
 try:
