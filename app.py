@@ -653,16 +653,59 @@ def _free_tcp_port(start=22000, end=22999):
             probe.close()
     return 0
 
+_BRIDGE_IFACE_PREFIXES = (
+    "lo", "docker", "br-", "veth", "virbr", "lxcbr", "cni", "flannel",
+    "tun", "tap", "pterodactyl", "zt", "wg", "kube", "podman", "cali",
+)
+
+
+def _iface_score(iface):
+    """Rank an interface by how likely the host can reach its address.
+
+    A VPS that runs Docker or Pterodactyl has extra bridges (docker0, br-...,
+    pterodactyl0) whose addresses exist only inside the guest. Handing one of
+    them to a proxy device or a port forward opens a listener that can never
+    connect, which is why a Minecraft join silently failed.
+    """
+    name = str(iface or "").strip().lower()
+    if name == "lo":
+        return -1
+    if name.startswith(_BRIDGE_IFACE_PREFIXES):
+        return 0
+    if name.startswith(("eth", "ens", "enp", "eno", "enx")):
+        return 100
+    if name.startswith(("bond", "br", "vlan")):
+        return 50
+    return 10
+
+
+def _best_global_ipv4(network):
+    """The instance address a client should use: the real NIC, not a bridge."""
+    best = ""
+    best_score = 0
+    for iface, data in (network or {}).items():
+        score = _iface_score(iface)
+        if score <= 0:
+            continue
+        for addr in (data or {}).get("addresses") or []:
+            addr = addr or {}
+            if addr.get("family") != "inet":
+                continue
+            if str(addr.get("scope") or "global") != "global":
+                continue
+            address = str(addr.get("address") or "")
+            if address and score > best_score:
+                best = address
+                best_score = score
+    return best
+
+
 def _container_ipv4(name):
     code, resp = _lxd_request('GET', f"/1.0/instances/{name}/state")
     if code != 200 or not isinstance(resp, dict):
         return ""
     interfaces = (resp.get("metadata") or {}).get("network") or {}
-    for iface in interfaces.values():
-        for addr in (iface or {}).get("addresses") or []:
-            if addr.get("family") == "inet" and addr.get("scope") == "global":
-                return str(addr.get("address") or "")
-    return ""
+    return _best_global_ipv4(interfaces)
 
 def _port_open(host, port, timeout=1.5):
     try:
@@ -1120,12 +1163,7 @@ def lxc_get_ip(name):
     if code == 200 and isinstance(resp, dict):
         meta = resp.get('metadata', resp)
         net = meta.get('network', {})
-        for iface, data in net.items():
-            if iface != 'lo':
-                addrs = data.get('addresses', [])
-                for a in addrs:
-                    if a.get('family') == 'inet':
-                        return a.get('address', '')
+        return _best_global_ipv4(net)
     return ''
 def _parse_mem_limit(val):
     val = val.strip()
