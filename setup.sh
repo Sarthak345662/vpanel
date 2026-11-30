@@ -46,11 +46,11 @@ if command -v apt-get >/dev/null 2>&1; then
   install_apt ca-certificates curl wget git jq python3 python3-venv python3-pip sudo openssl \
     cpu-checker qemu-kvm qemu-system-x86 qemu-utils cloud-image-utils \
     libvirt-daemon-system libvirt-clients \
-    bridge-utils virtinst virt-manager
+    bridge-utils virtinst virt-manager socat
   timeout 90 systemctl enable --now libvirtd 2>/dev/null || timeout 90 systemctl enable --now virtqemud 2>/dev/null || true
 elif command -v dnf >/dev/null 2>&1; then
   install_dnf ca-certificates curl wget git jq python3 python3-pip sudo openssl \
-    qemu-kvm qemu-img libvirt libvirt-daemon-config-network libvirt-client bridge-utils virt-install
+    qemu-kvm qemu-img libvirt libvirt-daemon-config-network libvirt-client bridge-utils virt-install socat
   systemctl enable --now libvirtd 2>/dev/null || true
 else
   echo "Supported package managers: apt-get or dnf."; exit 1

@@ -11738,6 +11738,140 @@ def get_container_ip(container_id):
         return lxc_get_ip(container_id)
     except:
         pass
+def _lxc_forward_device_key(port, protocol="tcp"):
+    proto = "udp" if str(protocol or "").lower() == "udp" else "tcp"
+    return "fwd-%s-%d" % (proto, int(port))
+
+
+def _add_lxc_forward_device(name, port, container_ip, container_port, protocol="tcp"):
+    """Open a public port through an Incus proxy device (no socat needed).
+
+    The Incus daemon owns the listener, so the forward survives panel restarts
+    and works on minimal hosts where the ``socat`` binary was never installed.
+    """
+    code, resp = _lxd_request('GET', f"/1.0/instances/{name}")
+    if code != 200 or not isinstance(resp, dict):
+        return False
+    devices = dict((resp.get("metadata") or {}).get("devices") or {})
+    proto = "udp" if str(protocol or "").lower() == "udp" else "tcp"
+    devices[_lxc_forward_device_key(port, proto)] = {
+        "type": "proxy",
+        "listen": "%s:0.0.0.0:%d" % (proto, int(port)),
+        "connect": "%s:%s:%d" % (proto, container_ip, int(container_port)),
+    }
+    code, _resp = _lxd_request('PATCH', f"/1.0/instances/{name}", data={"devices": devices})
+    return code in (200, 202)
+
+
+def _remove_lxc_forward_device(name, port, protocol="tcp"):
+    key = _lxc_forward_device_key(port, protocol)
+    cli = shutil.which("incus") or shutil.which("lxc")
+    if cli:
+        try:
+            proc = subprocess.run([cli, "config", "device", "remove", str(name), key],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=30)
+            if proc.returncode == 0:
+                return True
+        except Exception:
+            app.logger.debug("Could not remove the forward device through the CLI", exc_info=True)
+    # A null entry tells the merge patch to drop the device.
+    code, _resp = _lxd_request('PATCH', f"/1.0/instances/{name}",
+                               data={"devices": {key: None}})
+    return code in (200, 202)
+
+
+def start_ssh_tunnel_local(listen_port, target_port, ssh_port, password, target_host="127.0.0.1"):
+    """Forward a host port into a Non-KVM guest through the guest's own sshd.
+
+    A Non-KVM guest has no Incus instance (so no proxy device) and the panel
+    host may have no socat binary. QEMU already forwards the guest's sshd to a
+    host port, so a plain ``ssh -L`` gives Minecraft or any TCP service a
+    public port without extra packages.
+    """
+    import signal
+    ssh = shutil.which("ssh")
+    if not ssh:
+        raise RuntimeError("Panel host par ssh client nahi hai. "
+                           "'apt-get install -y openssh-client' chalayein.")
+    try:
+        listen_port = int(listen_port)
+        target_port = int(target_port)
+        ssh_port = int(ssh_port or 0)
+    except (TypeError, ValueError):
+        raise RuntimeError("Port forward ke liye port values valid nahi hain.")
+    if not ssh_port:
+        raise RuntimeError("Non-KVM VPS ka SSH port nahi mila. Pehle 'Reset SSH password' dabayein.")
+    askpass = "/tmp/vizion-fwd-%d.askpass" % listen_port
+    pidfile = "/tmp/socat_%d.pid" % listen_port
+    logfile = "/tmp/socat_%d.log" % listen_port
+    if os.path.exists(pidfile):
+        try:
+            with open(pidfile) as handle:
+                os.kill(int(handle.read().strip()), signal.SIGTERM)
+            time.sleep(0.5)
+        except Exception:
+            pass
+    try:
+        with open(askpass, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s\\n" "$VIZION_FWD_PASSWORD"\n')
+        os.chmod(askpass, 0o700)
+    except OSError as exc:
+        raise RuntimeError("SSH askpass helper nahi ban saka: %s" % exc)
+    env = dict(os.environ)
+    env.update({"VIZION_FWD_PASSWORD": str(password or ""),
+                "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force",
+                "DISPLAY": env.get("DISPLAY") or ":0"})
+    cmd = [ssh, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+           "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password",
+           "-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=20",
+           "-o", "ServerAliveInterval=30", "-o", "ExitOnForwardFailure=yes",
+           "-N", "-L", "0.0.0.0:%d:%s:%d" % (listen_port, target_host, target_port),
+           "-p", str(ssh_port), "root@127.0.0.1"]
+    with open(logfile, "w") as log_handle:
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log_handle, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    with open(pidfile, "w") as handle:
+        handle.write(str(proc.pid))
+    for _ in range(16):
+        if _port_open("127.0.0.1", listen_port) and proc.poll() is None:
+            return proc.pid
+        time.sleep(0.5)
+    detail = ""
+    try:
+        with open(logfile) as handle:
+            detail = " ".join(handle.read()[-300:].split())
+    except OSError:
+        pass
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    raise RuntimeError("SSH tunnel se port forward nahi khula"
+                       + (": " + detail if detail else "")
+                       + ". 'Reset SSH password' dabakar retry karein.")
+
+
+def _start_local_forward(container_id, external_port, container_ip, local_port, protocol="tcp"):
+    """Expose a container port: Incus proxy device first, socat as fallback.
+
+    Returns the socat pid, or None when the Incus daemon runs the listener.
+    """
+    if container_ip and _add_lxc_forward_device(container_id, external_port,
+                                                container_ip, local_port, protocol):
+        for _ in range(10):
+            if _port_open("127.0.0.1", external_port):
+                return None
+            time.sleep(0.5)
+    if not shutil.which("socat"):
+        raise RuntimeError(
+            "Port forward nahi khula: is VPS ke liye Incus proxy device accept nahi hua aur "
+            "panel host par 'socat' bhi install nahi hai. Panel host par "
+            "'sudo apt-get install -y socat' chalayein, phir retry karein.")
+    return start_socat_local("0.0.0.0", external_port, container_ip, local_port, protocol)
+
+
 def _port_in_use_on_host(port, protocol="tcp"):
     """True when this machine cannot bind the port (another process has it)."""
     kind = _socket.SOCK_DGRAM if str(protocol or "").lower() == "udp" else _socket.SOCK_STREAM
@@ -13723,19 +13857,24 @@ def create_port_forward():
                     public_ipv4 = _node_ssh_host(node)
                 if not _is_ssh_ip(public_ipv4):
                     raise Exception("Server ka public IPv4 nahi mila. Admin -> Settings -> Public IPv4 me server ka real IP daalein, phir retry karein.")
+                vps_kind = omega_vps_kind(vps['container_id'])
                 preferred = 25565 if preset == 'minecraft' else 0
                 external_port = _pick_forward_port(conn, requested_external, 'tcp', preferred, bool(node['is_local']))
                 if node['is_local']:
-                    container_ip = get_container_ip(vps['container_id'])
-                    if not container_ip:
-                        raise Exception('Could not determine container IP')
-                    pid = start_socat_local(public_ipv4, external_port, container_ip, local_port, 'tcp')
+                    if vps_kind == 'nonkvm':
+                        guest_password, guest_ssh_port = _omega_nonkvm_credentials(vps['container_id'])
+                        pid = start_ssh_tunnel_local(external_port, local_port, guest_ssh_port, guest_password)
+                    else:
+                        container_ip = get_container_ip(vps['container_id'])
+                        if not container_ip:
+                            raise Exception('Could not determine container IP')
+                        pid = _start_local_forward(vps['container_id'], external_port, container_ip, local_port, 'tcp')
                 else:
                     container_ip_resp, _ip_code = call_node_api(node['node_url'], node['api_key'], f"/api/container/{vps['container_id']}/ip")
                     container_ip = container_ip_resp.get('ip', '') if container_ip_resp else ''
                     if not container_ip:
                         raise Exception('Could not determine container IP on remote node')
-                    resp, code = call_node_api(node['node_url'], node['api_key'], '/api/socat/start', method='POST', data={'listen_ip': public_ipv4, 'port': external_port, 'container_ip': container_ip, 'container_port': int(local_port), 'protocol': 'tcp'})
+                    resp, code = call_node_api(node['node_url'], node['api_key'], '/api/socat/start', method='POST', data={'listen_ip': public_ipv4, 'port': external_port, 'container_ip': container_ip, 'container_port': int(local_port), 'protocol': 'tcp', 'container_id': vps['container_id'], 'vps_type': vps_kind})
                     if code != 200 or resp.get('error'):
                         raise Exception(resp.get('error', 'Failed to start socat on remote node'))
                     pid = resp.get('pid')
@@ -13802,13 +13941,17 @@ def delete_port_forward(port_id):
         method = forward['method'] if 'method' in forward.keys() else 'serveo'
         if method == 'ipv4':
             socat_pid = forward['socat_pid'] if 'socat_pid' in forward.keys() else None
+            protocol = forward['protocol'] if 'protocol' in forward.keys() else 'tcp'
             external_port = forward['remote_port']
             vps_data, node = get_node_for_vps(forward['vps_id'])
+            container_id = str((vps_data['container_id'] if vps_data is not None else '') or '')
             if node['is_local']:
+                if container_id:
+                    _remove_lxc_forward_device(container_id, external_port, protocol)
                 stop_socat_local(external_port, socat_pid)
             else:
                 try:
-                    call_node_api(node['node_url'], node['api_key'], '/api/socat/stop', method='POST', data={'port': external_port, 'pid': socat_pid})
+                    call_node_api(node['node_url'], node['api_key'], '/api/socat/stop', method='POST', data={'port': external_port, 'pid': socat_pid, 'container_id': container_id, 'protocol': protocol})
                 except:
                     pass
         conn.execute('DELETE FROM port_forwards WHERE id = ?', (port_id,))

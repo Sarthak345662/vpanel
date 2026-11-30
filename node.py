@@ -1673,6 +1673,109 @@ def container_download(container_id):
 # Port forwarding (socat) and public tunnels (serveo)
 # ---------------------------------------------------------------------------
 
+def _forward_device_key(port, protocol='tcp'):
+    proto = 'udp' if str(protocol or '').lower() == 'udp' else 'tcp'
+    return 'fwd-%s-%d' % (proto, int(port))
+
+
+def add_forward_device(name, port, container_ip, container_port, protocol='tcp'):
+    """Open a public port through Incus when socat is not installed."""
+    if not name:
+        return False
+    code, resp = _lxd_request('GET', f'/1.0/instances/{name}')
+    if code != 200 or not isinstance(resp, dict):
+        return False
+    devices = dict((resp.get('metadata') or {}).get('devices') or {})
+    proto = 'udp' if str(protocol or '').lower() == 'udp' else 'tcp'
+    devices[_forward_device_key(port, proto)] = {
+        'type': 'proxy',
+        'listen': '%s:0.0.0.0:%d' % (proto, int(port)),
+        'connect': '%s:%s:%d' % (proto, container_ip, int(container_port)),
+    }
+    code, _resp = _lxd_request('PATCH', f'/1.0/instances/{name}', data={'devices': devices})
+    return code in (200, 202)
+
+
+def remove_forward_device(name, port, protocol='tcp'):
+    if not name:
+        return False
+    key = _forward_device_key(port, protocol)
+    cli = shutil.which('incus') or shutil.which('lxc')
+    if cli:
+        try:
+            proc = subprocess.run([cli, 'config', 'device', 'remove', str(name), key],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=30)
+            if proc.returncode == 0:
+                return True
+        except Exception:
+            pass
+    code, _resp = _lxd_request('PATCH', f'/1.0/instances/{name}',
+                               data={'devices': {key: None}})
+    return code in (200, 202)
+
+
+def start_ssh_tunnel_local(listen_port, target_port, ssh_port, password, target_host='127.0.0.1'):
+    """Forward a public port into a Non-KVM guest through its sshd."""
+    import signal
+    ssh = shutil.which('ssh')
+    if not ssh:
+        raise RuntimeError('ssh client is not installed on this node')
+    try:
+        listen_port = int(listen_port)
+        target_port = int(target_port)
+        ssh_port = int(ssh_port or 0)
+    except (TypeError, ValueError):
+        raise RuntimeError('invalid port values for the forward')
+    if not ssh_port:
+        raise RuntimeError('no SSH port is recorded for this Non-KVM guest')
+    askpass = '/tmp/vizion-fwd-%d.askpass' % listen_port
+    pidfile = f'/tmp/socat_{listen_port}.pid'
+    logfile = f'/tmp/socat_{listen_port}.log'
+    if os.path.exists(pidfile):
+        try:
+            with open(pidfile) as handle:
+                os.kill(int(handle.read().strip()), signal.SIGTERM)
+            time.sleep(0.5)
+        except Exception:
+            pass
+    with open(askpass, 'w') as handle:
+        handle.write('#!/bin/sh\nprintf "%s\\n" "$VIZION_FWD_PASSWORD"\n')
+    os.chmod(askpass, 0o700)
+    env = dict(os.environ)
+    env.update({'VIZION_FWD_PASSWORD': str(password or ''),
+                'SSH_ASKPASS': askpass, 'SSH_ASKPASS_REQUIRE': 'force',
+                'DISPLAY': env.get('DISPLAY') or ':0'})
+    cmd = [ssh, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+           '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
+           '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=20',
+           '-o', 'ServerAliveInterval=30', '-o', 'ExitOnForwardFailure=yes',
+           '-N', '-L', '0.0.0.0:%d:%s:%d' % (listen_port, target_host, target_port),
+           '-p', str(ssh_port), 'root@127.0.0.1']
+    with open(logfile, 'w') as log_handle:
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log_handle, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    with open(pidfile, 'w') as handle:
+        handle.write(str(proc.pid))
+    for _ in range(16):
+        if _port_open(listen_port) and proc.poll() is None:
+            return proc.pid
+        time.sleep(0.5)
+    detail = ''
+    try:
+        with open(logfile) as handle:
+            detail = ' '.join(handle.read()[-300:].split())
+    except OSError:
+        pass
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    raise RuntimeError('the SSH tunnel for the forward did not open'
+                       + (': ' + detail if detail else ''))
+
+
 @app.route('/api/socat/start', methods=['POST'])
 @require_api_key
 def socat_start():
@@ -1684,11 +1787,38 @@ def socat_start():
     protocol = str(data.get('protocol') or 'tcp').strip().lower()
     if protocol not in ('tcp', 'udp'):
         protocol = 'tcp'
+    container_id = str(data.get('container_id') or '').strip()
+    vps_type = str(data.get('vps_type') or '').strip().lower()
 
     if not all([listen_ip, port, container_ip]):
         return jsonify({'error': 'listen_ip, port, and container_ip are required'}), 400
 
     try:
+        if vps_type == 'nonkvm' or (container_id and is_nonkvm(container_id)):
+            env = nonkvm_env(container_id)
+            try:
+                guest_ssh_port = int(env.get('PORT') or 0)
+            except (TypeError, ValueError):
+                guest_ssh_port = 0
+            if not guest_ssh_port:
+                return jsonify({'error': 'This Non-KVM VPS has no SSH port yet; start it and retry'}), 400
+            pid = start_ssh_tunnel_local(port, container_port, guest_ssh_port,
+                                         env.get('SSH_PASSWORD') or '')
+            _open_firewall_port(port, protocol)
+            return jsonify({'status': 'ok', 'pid': pid, 'mode': 'ssh',
+                            'protocol': protocol})
+        # An Incus proxy device needs no socat binary and outlives the panel.
+        if container_id and add_forward_device(container_id, port, container_ip,
+                                               container_port, protocol):
+            for _ in range(10):
+                if _port_open(port):
+                    _open_firewall_port(port, protocol)
+                    return jsonify({'status': 'ok', 'pid': None, 'mode': 'proxy',
+                                    'protocol': protocol})
+                time.sleep(0.5)
+        if not shutil.which('socat'):
+            return jsonify({'error': 'Neither an Incus proxy device nor socat is available on '
+                                     'this node. Run: apt-get install -y socat'}), 500
         import signal
         pidfile = f'/tmp/socat_{port}.pid'
         logfile = f'/tmp/socat_{port}.log'
@@ -1724,7 +1854,8 @@ def socat_start():
             return jsonify({'error': 'socat could not listen on port %s%s'
                                      % (port, (': ' + detail) if detail else '')}), 500
         _open_firewall_port(port, protocol)
-        return jsonify({'status': 'ok', 'pid': proc.pid, 'protocol': protocol})
+        return jsonify({'status': 'ok', 'pid': proc.pid, 'mode': 'socat',
+                        'protocol': protocol})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -1735,12 +1866,16 @@ def socat_stop():
     data = request.get_json()
     port = data.get('port')
     pid = data.get('pid')
+    container_id = str(data.get('container_id') or '').strip()
+    protocol = str(data.get('protocol') or 'tcp').strip().lower()
 
     if not port:
         return jsonify({'error': 'port is required'}), 400
 
     try:
         import signal
+        if container_id:
+            remove_forward_device(container_id, port, protocol)
         if pid:
             try:
                 os.kill(int(pid), signal.SIGTERM)

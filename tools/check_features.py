@@ -1264,6 +1264,41 @@ check("the node opens the port and reports a dead socat",
       "_open_firewall_port(port, protocol)" in node_src
       and "socat could not listen" in node_src, "")
 
+check("a forward opens through Incus when socat is missing",
+      "def _add_lxc_forward_device" in app_src
+      and "def _start_local_forward" in app_src
+      and "def add_forward_device" in node_src
+      and "Neither an Incus proxy device nor socat" in node_src, "")
+check("a proxy-device forward is removed with its rule",
+      "def _remove_lxc_forward_device" in app_src
+      and "_remove_lxc_forward_device(container_id, external_port, protocol)" in app_src
+      and "remove_forward_device(container_id, port, protocol)" in node_src, "")
+check("the installer adds socat for the fallback path",
+      "socat" in setup_text
+      and "pkg_install_optional socat" in io.open(
+          os.path.join(root, "scripts", "vizion-node-install.sh"),
+          encoding="utf-8").read(), "")
+check("a Non-KVM VPS forwards the port through its sshd",
+      "def start_ssh_tunnel_local" in app_src
+      and "guest_password, guest_ssh_port = _omega_nonkvm_credentials" in app_src
+      and "def start_ssh_tunnel_local" in node_src
+      and "vps_type == 'nonkvm'" in node_src, "")
+
+_real_which = panel.shutil.which
+_real_add_device = panel._add_lxc_forward_device
+panel._add_lxc_forward_device = lambda *a, **k: False
+panel.shutil.which = lambda name: None
+try:
+    panel._start_local_forward("omega-check-lxc", 25999, "10.0.0.2", 25565)
+    _socat_error = ""
+except RuntimeError as exc:
+    _socat_error = str(exc)
+finally:
+    panel._add_lxc_forward_device = _real_add_device
+    panel.shutil.which = _real_which
+check("a missing socat becomes an actionable error",
+      "socat" in _socat_error and "apt-get install -y socat" in _socat_error, _socat_error)
+
 print()
 if failures:
     print("FAILURES:", len(failures))

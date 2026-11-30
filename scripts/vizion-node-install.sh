@@ -181,6 +181,9 @@ install_incus_type() {
   install_incus
 }
 
+# Port forwards use an Incus proxy device first; socat is the fallback.
+pkg_install_optional socat
+
 case "$NODE_TYPE" in
   lxc) install_lxc_type ;;
   kvm) install_kvm_type ;;
