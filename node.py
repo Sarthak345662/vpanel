@@ -426,6 +426,28 @@ def _open_firewall_port(port, protocol='tcp'):
         pass
 
 
+def _udp_listening(port):
+    wanted = '%04X' % int(port)
+    for path in ('/proc/net/udp', '/proc/net/udp6'):
+        try:
+            with open(path) as handle:
+                next(handle, None)
+                for line in handle:
+                    parts = line.split()
+                    if len(parts) > 1 and parts[1].rsplit(':', 1)[-1].upper() == wanted:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _forward_listening(port, protocol='tcp'):
+    """A UDP proxy cannot be probed with a TCP connect."""
+    if str(protocol or '').lower() == 'udp':
+        return _udp_listening(port)
+    return _port_open(port)
+
+
 def _port_open(port, timeout=1.5):
     import socket
     try:
@@ -759,6 +781,60 @@ def node_public_ipv4(force=False):
 
 @app.route('/api/health')
 def health():
+    return jsonify({'status': 'ok'})
+
+
+def _pinggy_mod():
+    """core/pinggy.py, imported whether node.py runs from the repo or /opt."""
+    try:
+        from core import pinggy as mod
+        return mod
+    except ImportError:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'core', 'pinggy.py')
+        spec = importlib.util.spec_from_file_location('omega_pinggy', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+@app.route('/api/pinggy/ensure', methods=['POST'])
+@require_api_key
+def pinggy_ensure():
+    """Start (or reuse) a Pinggy tunnel for a port on this node."""
+    data = request.get_json(silent=True) or {}
+    key = str(data.get('key') or '').strip()
+    proto = 'udp' if str(data.get('proto') or '').lower() == 'udp' else 'tcp'
+    try:
+        port = int(data.get('port') or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not key or not 1 <= port <= 65535:
+        return jsonify({'error': 'key and a valid port are required'}), 400
+    try:
+        mod = _pinggy_mod()
+        result = mod.ensure_tunnel(key, port, proto, restart=bool(data.get('restart')))
+        return jsonify({'status': 'ok', **result})
+    except Exception as exc:
+        return jsonify({'error': str(exc)[:400]}), 500
+
+
+@app.route('/api/pinggy/stop', methods=['POST'])
+@require_api_key
+def pinggy_stop():
+    data = request.get_json(silent=True) or {}
+    key = str(data.get('key') or '').strip()
+    proto = 'udp' if str(data.get('proto') or '').lower() == 'udp' else 'tcp'
+    try:
+        port = int(data.get('port') or 0) or None
+    except (TypeError, ValueError):
+        port = None
+    if not key:
+        return jsonify({'error': 'key is required'}), 400
+    try:
+        _pinggy_mod().stop_tunnel(key, proto, port)
+    except Exception as exc:
+        return jsonify({'error': str(exc)[:400]}), 500
     return jsonify({'status': 'ok'})
 
 
@@ -1848,7 +1924,7 @@ def socat_start():
         if container_id and add_forward_device(container_id, port, container_ip,
                                                container_port, protocol):
             for _ in range(10):
-                if _port_open(port):
+                if _forward_listening(port, protocol):
                     _open_firewall_port(port, protocol)
                     return jsonify({'status': 'ok', 'pid': None, 'mode': 'proxy',
                                     'protocol': protocol})

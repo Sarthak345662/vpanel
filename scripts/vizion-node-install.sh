@@ -183,6 +183,8 @@ install_incus_type() {
 
 # Port forwards use an Incus proxy device first; socat is the fallback.
 pkg_install_optional socat
+# Pinggy tunnels (SSH + port forwards without a public IP) need an ssh client.
+pkg_install_optional openssh-client curl
 
 case "$NODE_TYPE" in
   lxc) install_lxc_type ;;
@@ -239,6 +241,16 @@ chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/.node_api_key" 2>/dev/nu
 chmod 0640 "${INSTALL_DIR}/.node_api_key"
 echo "[node-install] agent API key synced from /etc/omega-panel/node-token"
 
+# Panel and node can share /opt/omega-panel, in which case the renamed copy above
+# was skipped: fall back to the repo unit so `install` never fails here.
+if [[ ! -f "$INSTALL_DIR/systemd/omega-node.service" ]]; then
+  install -d "$INSTALL_DIR/systemd"
+  if [[ -f "$APP_DIR/systemd/vizion-node.service" ]]; then
+    cp -f "$APP_DIR/systemd/vizion-node.service" "$INSTALL_DIR/systemd/omega-node.service"
+  else
+    cp -f "$INSTALL_DIR/systemd/vizion-node.service" "$INSTALL_DIR/systemd/omega-node.service"
+  fi
+fi
 install -m 0644 "$INSTALL_DIR/systemd/omega-node.service" "/etc/systemd/system/${UNIT}"
 # A node on another VPS must listen beyond loopback for the panel to reach it.
 if [[ "$NODE_BIND" != "127.0.0.1" ]]; then

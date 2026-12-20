@@ -921,10 +921,10 @@ def _open_ssh_firewall_port(port, protocol="tcp"):
     except Exception:
         app.logger.debug("Could not open firewall port %s", port, exc_info=True)
 
-def _store_vps_ssh(vps_id, host, port, password=None):
+def _store_vps_ssh(vps_id, host, port, password=None, local_port=None):
     """Remember the direct SSH endpoint; never wipe a known password."""
     host = str(host or "").strip()
-    if host and not _is_ssh_ip(host):
+    if host and not _is_ssh_ip(host) and not _omega_is_pinggy_host(host):
         # A proxy/loopback address can never accept the VPS port: keep whatever
         # old (working) IP the row already has instead of overwriting it.
         host = ""
@@ -935,9 +935,112 @@ def _store_vps_ssh(vps_id, host, port, password=None):
             "ssh_password=COALESCE(NULLIF(?,''), ssh_password) WHERE id=?",
             (str(host or "").strip(), str(port or "").strip(),
              str(password or "").strip(), int(vps_id)))
+        if local_port:
+            try:
+                conn.execute("UPDATE vps SET ssh_local_port=? WHERE id=?",
+                             (str(int(local_port)), int(vps_id)))
+            except Exception:
+                app.logger.debug("vps.ssh_local_port column missing", exc_info=True)
         conn.commit()
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Pinggy: public host:port for a VPS' SSH (works behind NAT, no public IP needed)
+# ---------------------------------------------------------------------------
+def _omega_is_pinggy_host(host):
+    try:
+        from core import pinggy as _pg
+    except ImportError:  # flat layout
+        import pinggy as _pg
+    return _pg.is_pinggy_host(host)
+
+
+def _omega_pinggy_mod():
+    try:
+        from core import pinggy as _pg
+    except ImportError:  # flat layout
+        import pinggy as _pg
+    return _pg
+
+
+def _omega_pinggy_enabled():
+    if str(os.environ.get("OMEGA_PINGGY", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return False
+    try:
+        return _omega_pinggy_mod().available()
+    except Exception:
+        return False
+
+
+def _omega_pinggy_expose(node, key, local_port, proto="tcp", restart=False):
+    """Return ``(host, port)`` of a pinggy tunnel to ``local_port`` on the node."""
+    local_port = int(local_port)
+    if node is None or bool(node["is_local"]):
+        result = _omega_pinggy_mod().ensure_tunnel(key, local_port, proto, restart=restart)
+        return result["host"], int(result["port"])
+    resp, code = call_node_api(node["node_url"], node["api_key"], "/api/pinggy/ensure",
+                               method="POST", timeout=120,
+                               data={"key": key, "port": local_port, "proto": proto,
+                                     "restart": bool(restart)})
+    if code in (404, 405):
+        raise RuntimeError("The node agent is outdated (no Pinggy support). Update that node.")
+    if code != 200 or not isinstance(resp, dict) or resp.get("error"):
+        raise RuntimeError((resp or {}).get("error") if isinstance(resp, dict) else "Node could not start Pinggy")
+    return str(resp.get("host") or ""), int(resp.get("port") or 0)
+
+
+def _omega_pinggy_stop(node, key, proto="tcp", local_port=None):
+    if node is None or bool(node["is_local"]):
+        _omega_pinggy_mod().stop_tunnel(key, proto, int(local_port) if local_port else None)
+        return
+    call_node_api(node["node_url"], node["api_key"], "/api/pinggy/stop", method="POST", timeout=30,
+                  data={"key": key, "proto": proto, "port": int(local_port) if local_port else 0})
+
+
+def _omega_pinggy_refresh_all():
+    """Keep tunnels alive and copy a changed pinggy address into the VPS rows."""
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT v.id, v.container_id, v.ssh_host, v.ssh_port, v.ssh_command, v.ssh_local_port, "
+            "n.node_url, n.api_key, COALESCE(n.is_local,1) AS is_local "
+            "FROM vps v LEFT JOIN nodes n ON n.id = v.node_id "
+            "WHERE COALESCE(v.ssh_local_port,'') != '' AND COALESCE(v.status,'') != 'deleted'").fetchall()
+    finally:
+        conn.close()
+    for row in rows:
+        try:
+            old_host = str(row["ssh_host"] or "")
+            old_port = str(row["ssh_port"] or "")
+            if not _omega_is_pinggy_host(old_host):
+                continue
+            node = {"node_url": row["node_url"], "api_key": row["api_key"], "is_local": row["is_local"]}
+            host, port = _omega_pinggy_expose(node, row["container_id"], int(row["ssh_local_port"]))
+            if not host or not port or (host == old_host and str(port) == old_port):
+                continue
+            command = "ssh root@%s -p %s" % (host, port)
+            conn = get_db()
+            try:
+                conn.execute("UPDATE vps SET ssh_host=?, ssh_port=?, ssh_command=? WHERE id=?",
+                             (host, str(port), command, row["id"]))
+                conn.commit()
+            finally:
+                conn.close()
+            add_log("info", "%s: Pinggy SSH address changed to %s:%s" % (row["container_id"], host, port), "vps")
+        except Exception:
+            app.logger.debug("Pinggy refresh failed for %s", row["container_id"], exc_info=True)
+
+
+def _omega_pinggy_watch_loop():
+    time.sleep(20)
+    while True:
+        try:
+            _omega_pinggy_refresh_all()
+        except Exception:
+            app.logger.debug("Pinggy watcher failed", exc_info=True)
+        time.sleep(120)
 
 def _ssh_password_works(port, password, timeout=45):
     """Log in with the exact password the page shows, the way Termius does.
@@ -1091,6 +1194,21 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
         raise RuntimeError("The VPS did not report an SSH port")
     _say(82, "Opening the SSH port\u2026")
     _open_ssh_firewall_port(port)
+    local_ssh_port = int(port or 0)
+    pinggy_addr = None
+    if local_ssh_port and _omega_pinggy_enabled():
+        _say(86, "Creating the Pinggy tunnel (public host:port)\u2026")
+        try:
+            pinggy_addr = _omega_pinggy_expose(node, container_id, local_ssh_port, restart=bool(repair))
+        except Exception as exc:
+            app.logger.warning("Pinggy tunnel failed for %s: %s", container_id, exc)
+            add_log("warning", "%s: Pinggy tunnel failed (%s); using the node IP instead" % (container_id, exc), "vps")
+    if pinggy_addr and pinggy_addr[0] and pinggy_addr[1]:
+        _say(94, "Saving the Pinggy SSH details\u2026")
+        _store_vps_ssh(vps_id, pinggy_addr[0], pinggy_addr[1], password, local_port=local_ssh_port)
+        _say(100, "SSH ready")
+        return {"host": pinggy_addr[0], "port": pinggy_addr[1], "password": password,
+                "command": "ssh root@%s -p %s" % pinggy_addr}
     if not _is_ssh_ip(host):
         # Only this machine's own egress address is a safe last resort.
         try:
@@ -5596,7 +5714,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                         {% if fwd['serveo_url'] and fwd['serveo_url'].startswith('http') %}
                                         <a href="{{ fwd['serveo_url'] }}" target="_blank" style="color:var(--green);text-decoration:none;">{{ fwd['serveo_url'] }}</a>
                                         {% elif fwd['serveo_url'] %}
-                                        <span>{{ fwd['serveo_url'] }}</span>
+                                        <span>{{ fwd['serveo_url'] }}</span>{% if (fwd['protocol'] if 'protocol' in fwd.keys() else 'tcp') == 'udp' %} <span class="text-dim" style="font-size:10px;">UDP</span>{% endif %}
                                         <button class="btn btn-ghost btn-sm" type="button" onclick='copyToClipboard({{ fwd["serveo_url"]|tojson }})' style="padding:1px 6px;font-size:10px;margin-left:4px;">Copy</button>
                                         {% else %}
                                         <span>Pending...</span>
@@ -5652,6 +5770,8 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                 <label>Type</label>
                                 <select name="forward_kind" id="pf-kind" class="form-control">
                                     <option value="tcp" {% if settings['port_forwarding_method'] == 'ipv4' %}selected{% endif %}>TCP &mdash; Minecraft / game / app (IP:port)</option>
+                                    <option value="udp">UDP &mdash; Minecraft Bedrock / voice / game</option>
+                                    <option value="both">TCP + UDP (dono)</option>
                                     <option value="http" {% if settings['port_forwarding_method'] != 'ipv4' %}selected{% endif %}>HTTP tunnel &mdash; Serveo URL (websites)</option>
                                 </select>
                             </div>
@@ -5662,8 +5782,9 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                 <select name="preset" id="pf-preset" class="form-control">
                                     <option value="custom">Custom port</option>
                                     <option value="minecraft">Minecraft (Java) &mdash; 25565/TCP</option>
+                                    <option value="bedrock">Minecraft (Bedrock) &mdash; 19132/UDP</option>
                                 </select>
-                                <p class="text-dim" style="font-size:10px;margin-top:4px;">Minecraft server ke liye 25565. Wings/Pterodactyl me isi external port ko allocation ke roop me add karein.</p>
+                                <p class="text-dim" style="font-size:10px;margin-top:4px;">Java = 25565/TCP, Bedrock = 19132/UDP. Agar wo port busy ho to panel khud dusra free port de deta hai (join address me wahi dikhega).</p>
                             </div>
                             <div class="form-group">
                                 <label>Port (inside VPS)</label>
@@ -5695,7 +5816,11 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             if (preset.value === 'minecraft') {
                                 local.value = 25565;
                                 if (kind) kind.value = 'tcp';
-                                if (!external.value) external.value = 25565;
+                                external.value = '';
+                            } else if (preset.value === 'bedrock') {
+                                local.value = 19132;
+                                if (kind) kind.value = 'udp';
+                                external.value = '';
                             }
                         });
                     })();
@@ -11475,7 +11600,7 @@ def init_db():
         )
     """)
     conn.commit()
-    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', []), ("ALTER TABLE port_forwards ADD COLUMN protocol TEXT DEFAULT 'tcp'", []), ("ALTER TABLE port_forwards ADD COLUMN label TEXT DEFAULT ''", [])]
+    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', []), ("ALTER TABLE port_forwards ADD COLUMN protocol TEXT DEFAULT 'tcp'", []), ("ALTER TABLE port_forwards ADD COLUMN label TEXT DEFAULT ''", []), ('ALTER TABLE vps ADD COLUMN ssh_local_port TEXT DEFAULT ""', [])]
     for sql, params in migrations:
         try:
             conn.execute(sql, params)
@@ -11603,6 +11728,8 @@ def migrate_nodes():
                 "FROM vps v LEFT JOIN nodes n ON n.id = v.node_id "
                 "WHERE COALESCE(v.ssh_host,'') != ''").fetchall():
             _old_host = str(_row["ssh_host"] or "").strip()
+            if _omega_is_pinggy_host(_old_host):
+                continue
             # Rows saved before this fix point at the panel domain or at the
             # proxy IP it resolves to (172.67.x.x for Cloudflare); both refuse
             # SSH. Rewrite them to the address that can really answer.
@@ -11891,6 +12018,28 @@ def start_ssh_tunnel_local(listen_port, target_port, ssh_port, password, target_
                        + ". 'Reset SSH password' dabakar retry karein.")
 
 
+def _udp_listening(port):
+    """True when some process on this host already listens on the UDP port."""
+    wanted = "%04X" % int(port)
+    for path in ("/proc/net/udp", "/proc/net/udp6"):
+        try:
+            with open(path) as handle:
+                next(handle, None)
+                for line in handle:
+                    parts = line.split()
+                    if len(parts) > 1 and parts[1].rsplit(":", 1)[-1].upper() == wanted:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _forward_listening(port, protocol="tcp"):
+    if str(protocol or "").lower() == "udp":
+        return _udp_listening(port)
+    return _port_open("127.0.0.1", port)
+
+
 def _start_local_forward(container_id, external_port, container_ip, local_port, protocol="tcp"):
     """Expose a container port: Incus proxy device first, socat as fallback.
 
@@ -11899,7 +12048,8 @@ def _start_local_forward(container_id, external_port, container_ip, local_port, 
     if container_ip and _add_lxc_forward_device(container_id, external_port,
                                                 container_ip, local_port, protocol):
         for _ in range(10):
-            if _port_open("127.0.0.1", external_port):
+            # A UDP listener cannot be probed with a TCP connect.
+            if _forward_listening(external_port, protocol):
                 return None
             time.sleep(0.5)
     if not shutil.which("socat"):
@@ -11925,17 +12075,23 @@ def _port_in_use_on_host(port, protocol="tcp"):
         probe.close()
 
 
-def _pick_forward_port(conn, requested, protocol="tcp", preferred=0, check_host=True):
-    """External port for a direct forward: honour the user, else pick a free one."""
-    used = set()
+def _pick_forward_port(conn, requested, protocol="tcp", preferred=0, check_host=True,
+                       fallback=False, notes=None, exclude=None):
+    """External port for a direct forward.
+
+    With ``fallback=True`` a busy requested port (for example Bedrock's 19132)
+    is not an error: the next free port is assigned and a note says so.
+    """
+    proto = "udp" if str(protocol or "").lower() == "udp" else "tcp"
+    used = set(int(x) for x in (exclude or ()))
     try:
-        for row in conn.execute("SELECT remote_port FROM port_forwards "
+        for row in conn.execute("SELECT remote_port, COALESCE(protocol,'tcp') FROM port_forwards "
                                 "WHERE COALESCE(method,'') IN ('ipv4','tcp')"):
             try:
                 value = int(row[0])
             except (TypeError, ValueError):
                 continue
-            if value:
+            if value and str(row[1] or "tcp").lower() == proto:
                 used.add(value)
     except Exception:
         pass
@@ -11945,9 +12101,16 @@ def _pick_forward_port(conn, requested, protocol="tcp", preferred=0, check_host=
             return False
         if int(port) in used:
             return False
-        if check_host and _port_in_use_on_host(port, protocol):
+        if check_host and _port_in_use_on_host(port, proto):
             return False
         return True
+
+    def _random_free():
+        for _ in range(60):
+            candidate = get_random_free_port()
+            if _free(candidate):
+                return candidate
+        raise ValueError("No free external port was found. Try again or set one manually.")
 
     if requested:
         try:
@@ -11956,18 +12119,116 @@ def _pick_forward_port(conn, requested, protocol="tcp", preferred=0, check_host=
             raise ValueError("External port must be a number")
         if not 1 <= wanted <= 65535:
             raise ValueError("External port must be between 1 and 65535")
-        if wanted in used:
-            raise ValueError("External port %d is already used by another forward" % wanted)
-        if check_host and _port_in_use_on_host(wanted, protocol):
+        if _free(wanted):
+            return wanted
+        if not fallback:
+            if wanted in used:
+                raise ValueError("External port %d is already used by another forward" % wanted)
             raise ValueError("External port %d is already busy on the server. Pick another one." % wanted)
-        return wanted
+        alt = _random_free()
+        if notes is not None:
+            notes.append("Port %d (%s) busy tha, isliye %d assign hua." % (wanted, proto.upper(), alt))
+        return alt
     if preferred and _free(preferred):
         return int(preferred)
-    for _ in range(40):
-        candidate = get_random_free_port()
-        if _free(candidate):
-            return candidate
-    raise ValueError("No free external port was found. Try again or set one manually.")
+    alt = _random_free()
+    if preferred and notes is not None:
+        notes.append("Default port %d (%s) busy tha, isliye %d assign hua." % (preferred, proto.upper(), alt))
+    return alt
+
+
+def _forward_error_is_busy(exc):
+    text = str(exc).lower()
+    return any(token in text for token in ("address already in use", "already in use", "in use",
+                                           "bind", "could not listen", "busy", "address in use",
+                                           "failed to listen", "port forward nahi khula"))
+
+
+def _omega_start_direct_forward(node, vps, vps_kind, external_port, local_port, proto, public_ipv4):
+    """Open ``external_port`` on the node and return the forwarder pid (or None)."""
+    if node['is_local']:
+        if vps_kind == 'nonkvm':
+            if proto == 'udp':
+                raise RuntimeError("Non-KVM VPS par UDP forward nahi ho sakta (software VM sirf SSH/TCP deta hai). "
+                                   "Bedrock ke liye LXC ya KVM VPS use karein.")
+            guest_password, guest_ssh_port = _omega_nonkvm_credentials(vps['container_id'])
+            return start_ssh_tunnel_local(external_port, local_port, guest_ssh_port, guest_password)
+        container_ip = get_container_ip(vps['container_id'])
+        if not container_ip:
+            raise RuntimeError('Could not determine container IP')
+        return _start_local_forward(vps['container_id'], external_port, container_ip, local_port, proto)
+    container_ip_resp, _ip_code = call_node_api(node['node_url'], node['api_key'], f"/api/container/{vps['container_id']}/ip")
+    container_ip = container_ip_resp.get('ip', '') if container_ip_resp else ''
+    if not container_ip:
+        raise RuntimeError('Could not determine container IP on remote node')
+    resp, code = call_node_api(node['node_url'], node['api_key'], '/api/socat/start', method='POST',
+                               data={'listen_ip': public_ipv4 or '0.0.0.0', 'port': external_port,
+                                     'container_ip': container_ip, 'container_port': int(local_port),
+                                     'protocol': proto, 'container_id': vps['container_id'],
+                                     'vps_type': vps_kind})
+    if code != 200 or resp.get('error'):
+        raise RuntimeError(resp.get('error', 'Failed to start the forward on the remote node'))
+    return resp.get('pid')
+
+
+def _omega_create_direct_forwards(conn, user_id, vps, node, vps_id, local_port, kind,
+                                  requested_external, preset, label):
+    """Create TCP / UDP / both forwards. Returns ``(rows, notes)``.
+
+    * A busy external port (e.g. 19132) never fails: another free port is used.
+    * UDP (Minecraft Bedrock) is supported next to TCP (Java).
+    * Hosts without a public IPv4 get a Pinggy address instead of an error.
+    """
+    settings = get_settings()
+    public_ipv4 = str(settings['public_ipv4'] if 'public_ipv4' in settings.keys() else '').strip()
+    if not _is_ssh_ip(public_ipv4):
+        public_ipv4 = _node_ssh_host(node)
+    via_pinggy = False
+    if not _is_ssh_ip(public_ipv4):
+        if _omega_pinggy_enabled():
+            via_pinggy = True
+        else:
+            raise RuntimeError("Server ka public IPv4 nahi mila. Admin -> Settings -> Public IPv4 me server ka "
+                               "real IP daalein, ya host par 'openssh-client' install karein (Pinggy fallback).")
+    vps_kind = omega_vps_kind(vps['container_id'])
+    protocols = ['tcp', 'udp'] if kind == 'both' else [kind]
+    notes, rows, first_external = [], [], None
+    for proto in protocols:
+        preferred = 25565 if (preset == 'minecraft' and proto == 'tcp') else \
+                    19132 if (preset == 'bedrock' and proto == 'udp') else 0
+        wanted = requested_external
+        if kind == 'both' and first_external and not wanted:
+            wanted = str(first_external)
+        busy, last_exc, external_port, pid = set(), None, None, None
+        for _attempt in range(6):
+            external_port = _pick_forward_port(conn, wanted, proto, preferred, bool(node['is_local']),
+                                               fallback=True, notes=notes, exclude=busy)
+            try:
+                pid = _omega_start_direct_forward(node, vps, vps_kind, external_port, local_port, proto, public_ipv4)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if not _forward_error_is_busy(exc):
+                    raise
+                busy.add(int(external_port))
+                wanted, preferred = '', 0
+        if last_exc is not None:
+            raise last_exc
+        first_external = first_external or external_port
+        public_url = "%s:%d" % (public_ipv4, external_port)
+        method = 'ipv4'
+        if via_pinggy:
+            tunnel_key = "pf-%s-%s-%d" % (vps['container_id'], proto, external_port)
+            host, port = _omega_pinggy_expose(node, tunnel_key, external_port, proto)
+            public_url = "%s:%d" % (host, port)
+        conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method, socat_pid, protocol, label) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                     (user_id, vps_id, local_port, external_port, public_url, method, pid, proto, label))
+        conn.commit()
+        if node['is_local']:
+            _open_ssh_firewall_port(external_port, proto)
+        rows.append({'protocol': proto, 'external_port': external_port, 'url': public_url, 'local_port': local_port})
+    return rows, notes
 
 
 def start_socat_local(listen_ip, port, container_ip, container_port=None, protocol="tcp"):
@@ -13863,16 +14124,19 @@ def create_port_forward():
     forward_kind = (request.form.get('forward_kind') or 'tcp').strip().lower()
     preset = (request.form.get('preset') or 'custom').strip().lower()
     if preset == 'minecraft':
-        # A Minecraft server needs a real TCP port to join, so this preset never
-        # goes through the HTTP-only Serveo tunnel.
+        # Minecraft Java needs a real TCP port, so this preset never goes
+        # through the HTTP-only Serveo tunnel.
         forward_kind = 'tcp'
-    if forward_kind not in ('tcp', 'http'):
+    elif preset == 'bedrock':
+        # Minecraft Bedrock (Pocket/Windows 10) speaks UDP, default port 19132.
+        forward_kind = 'udp'
+    if forward_kind not in ('tcp', 'udp', 'both', 'http'):
         forward_kind = 'tcp'
     if not vps_id or not local_port.isdigit() or not 1 <= int(local_port) <= 65535:
         flash('All fields are required', 'error')
         return redirect(url_for('port_forwarding'))
     local_port = int(local_port)
-    label = 'Minecraft (Java)' if preset == 'minecraft' else ''
+    label = {'minecraft': 'Minecraft (Java)', 'bedrock': 'Minecraft (Bedrock)'}.get(preset, '')
     conn = get_db()
     vps = conn.execute('SELECT * FROM vps WHERE id = ? AND (user_id = ? OR id IN (SELECT vps_id FROM vps_shares WHERE shared_with = ?))', (vps_id, session['user_id'], session['user_id'])).fetchone()
     if not vps or vps['status'] != 'running':
@@ -13880,51 +14144,28 @@ def create_port_forward():
         conn.close()
         return redirect(url_for('port_forwarding'))
     settings = get_settings()
-    if forward_kind == 'tcp':
+    if forward_kind in ('tcp', 'udp', 'both'):
         user_port_count = conn.execute('SELECT COUNT(*) as c FROM port_forwards WHERE user_id = ?', (session['user_id'],)).fetchone()['c']
-        if user_port_count >= settings['max_ports_per_user']:
+        needed_slots = 2 if forward_kind == 'both' else 1
+        if user_port_count + needed_slots > settings['max_ports_per_user']:
             flash(f"Port quota reached ({settings['max_ports_per_user']}). Delete some ports first.", 'error')
             conn.close()
             return redirect(url_for('port_forwarding'))
     try:
         try:
             vps_data, node = get_node_for_vps(vps_id)
-            if forward_kind == 'tcp':
-                public_ipv4 = str(settings['public_ipv4'] if 'public_ipv4' in settings.keys() else '').strip()
-                if not _is_ssh_ip(public_ipv4):
-                    public_ipv4 = _node_ssh_host(node)
-                if not _is_ssh_ip(public_ipv4):
-                    raise Exception("Server ka public IPv4 nahi mila. Admin -> Settings -> Public IPv4 me server ka real IP daalein, phir retry karein.")
-                vps_kind = omega_vps_kind(vps['container_id'])
-                preferred = 25565 if preset == 'minecraft' else 0
-                external_port = _pick_forward_port(conn, requested_external, 'tcp', preferred, bool(node['is_local']))
-                if node['is_local']:
-                    if vps_kind == 'nonkvm':
-                        guest_password, guest_ssh_port = _omega_nonkvm_credentials(vps['container_id'])
-                        pid = start_ssh_tunnel_local(external_port, local_port, guest_ssh_port, guest_password)
-                    else:
-                        container_ip = get_container_ip(vps['container_id'])
-                        if not container_ip:
-                            raise Exception('Could not determine container IP')
-                        pid = _start_local_forward(vps['container_id'], external_port, container_ip, local_port, 'tcp')
-                else:
-                    container_ip_resp, _ip_code = call_node_api(node['node_url'], node['api_key'], f"/api/container/{vps['container_id']}/ip")
-                    container_ip = container_ip_resp.get('ip', '') if container_ip_resp else ''
-                    if not container_ip:
-                        raise Exception('Could not determine container IP on remote node')
-                    resp, code = call_node_api(node['node_url'], node['api_key'], '/api/socat/start', method='POST', data={'listen_ip': public_ipv4, 'port': external_port, 'container_ip': container_ip, 'container_port': int(local_port), 'protocol': 'tcp', 'container_id': vps['container_id'], 'vps_type': vps_kind})
-                    if code != 200 or resp.get('error'):
-                        raise Exception(resp.get('error', 'Failed to start socat on remote node'))
-                    pid = resp.get('pid')
-                public_url = "%s:%d" % (public_ipv4, external_port)
-                conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method, socat_pid, protocol, label) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', (session['user_id'], vps_id, local_port, external_port, public_url, 'ipv4', pid, 'tcp', label))
-                conn.commit()
-                _open_ssh_firewall_port(external_port)
-                log_activity(session['user_id'], 'create_port_forward', 'port', json.dumps({'vps': vps['container_name'], 'local': local_port, 'url': public_url, 'method': 'tcp', 'label': label}), request.remote_addr)
-                if label:
-                    flash(f"{label} forward ready: join with {public_url} (VPS port {local_port}). Wings/Pterodactyl me allocation {external_port} add karein.", 'success')
-                else:
-                    flash(f"Port forward ready: {public_url} -> VPS port {local_port}", 'success')
+            if forward_kind in ('tcp', 'udp', 'both'):
+                rows, notes = _omega_create_direct_forwards(
+                    conn, session['user_id'], vps, node, vps_id, local_port, forward_kind,
+                    requested_external, preset, label)
+                for row in rows:
+                    log_activity(session['user_id'], 'create_port_forward', 'port', json.dumps({'vps': vps['container_name'], 'local': local_port, 'url': row['url'], 'method': row['protocol'], 'label': label}), request.remote_addr)
+                joined = ' + '.join('%s (%s)' % (row['url'], row['protocol'].upper()) for row in rows)
+                message = (f"{label} forward ready: {joined} -> VPS port {local_port}." if label
+                           else f"Port forward ready: {joined} -> VPS port {local_port}")
+                if notes:
+                    message += ' ' + ' '.join(notes)
+                flash(message, 'success')
             else:
                 serveo_cmd = f"ssh -o StrictHostKeyChecking=no -R 80:localhost:{local_port} serveo.net"
                 if node['is_local']:
@@ -13983,6 +14224,11 @@ def delete_port_forward(port_id):
             external_port = forward['remote_port']
             vps_data, node = get_node_for_vps(forward['vps_id'])
             container_id = str((vps_data['container_id'] if vps_data is not None else '') or '')
+            try:
+                if _omega_is_pinggy_host(str(forward['serveo_url'] or '').rsplit(':', 1)[0]):
+                    _omega_pinggy_stop(node, "pf-%s-%s-%d" % (container_id, protocol, int(external_port)), protocol, external_port)
+            except Exception:
+                app.logger.debug("Could not stop the forward's pinggy tunnel", exc_info=True)
             if node['is_local']:
                 if container_id:
                     _remove_lxc_forward_device(container_id, external_port, protocol)
@@ -14346,6 +14592,11 @@ def _omega_node_enroll_key():
     try:
         row = conn.execute("SELECT id, node_enroll_key FROM settings LIMIT 1").fetchone()
         if not row:
+            # A fresh database has no settings row yet; create it so a key exists.
+            conn.execute("INSERT INTO settings DEFAULT VALUES")
+            conn.commit()
+            row = conn.execute("SELECT id, node_enroll_key FROM settings LIMIT 1").fetchone()
+        if not row:
             return ""
         key = str(row["node_enroll_key"] or "").strip()
         if not key:
@@ -14577,6 +14828,69 @@ def node_connection_status(node_id):
             status = 'online'
     return jsonify({'name': node['name'], 'status': status, 'online': status == 'online',
                     'vps_count': node['vps_count'], 'max_vps': node['max_vps']})
+
+
+@app.route('/api/nodes/enroll', methods=['POST'])
+@limiter.limit('30/minute')
+def api_nodes_enroll():
+    """Called by scripts/vizion-node-connect.sh on a freshly installed node.
+
+    The route was missing before, so every ``--node-connect`` ended with
+    HTTP 404 and the node never showed up as connected. The shared secret is
+    the enrollment key from Admin -> Nodes; the node's own token becomes the
+    X-API-Key the panel uses for all later calls.
+    """
+    supplied = (request.headers.get('X-Omega-Enroll') or '').strip()
+    expected = _omega_node_enroll_key()
+    if not supplied or not expected or not hmac.compare_digest(supplied, expected):
+        return jsonify({'error': 'Invalid enrollment key'}), 403
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
+    node_url = str(data.get('node_url') or '').strip().rstrip('/')
+    token = str(data.get('token') or '').strip()
+    hostname = str(data.get('hostname') or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{1,63}', name):
+        return jsonify({'error': 'Invalid node name'}), 400
+    if not re.fullmatch(r'https?://[A-Za-z0-9.\-\[\]:]+(/.*)?', node_url):
+        return jsonify({'error': 'Invalid node URL'}), 400
+    if len(token) < 16:
+        return jsonify({'error': 'Missing node token'}), 400
+    # If the agent only knows its loopback URL, use the address it called from.
+    from urllib.parse import urlparse as _urlparse
+    parsed = _urlparse(node_url)
+    if (parsed.hostname or '') in ('127.0.0.1', 'localhost', '::1'):
+        forwarded = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+        caller = forwarded or request.remote_addr or ''
+        if caller and caller not in ('127.0.0.1', '::1'):
+            node_url = '%s://%s:%s' % (parsed.scheme, caller, parsed.port or 5001)
+    # Reachability + token check. A node behind a firewall is still saved as
+    # "pending" so the connect page can flip it to online later.
+    status = 'pending'
+    note = ''
+    resp, code = call_node_api(node_url, token, '/api/netinfo', timeout=8)
+    if code == 200 and isinstance(resp, dict) and not resp.get('error'):
+        status = 'online'
+    elif code in (401, 403):
+        note = 'Node answered but rejected the token (token mismatch).'
+    else:
+        note = 'Panel could not reach %s yet - open port 5001 for the panel IP.' % node_url
+    conn = get_db()
+    try:
+        row = conn.execute('SELECT id FROM nodes WHERE name = ? AND is_local = 0', (name,)).fetchone()
+        if row:
+            conn.execute('UPDATE nodes SET node_url=?, api_key=?, status=?, hostname=COALESCE(NULLIF(?,\'\'), hostname) WHERE id=?',
+                         (node_url, token, status, hostname, row['id']))
+            node_id = row['id']
+        else:
+            cur = conn.execute(
+                'INSERT INTO nodes (name, hostname, node_url, api_key, max_vps, is_local, status) VALUES (?,?,?,?,?,0,?)',
+                (name, hostname or (parsed.hostname or name), node_url, token, 500, status))
+            node_id = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+    add_log('info', 'Node %s enrolled from %s (%s)' % (name, request.remote_addr, status), 'node')
+    return jsonify({'ok': True, 'node_id': node_id, 'status': status, 'note': note})
 
 
 EMBEDDED_TEMPLATES["node_connect.html"] = r"""<!DOCTYPE html>
@@ -16151,17 +16465,21 @@ def _create_vps_for_user(user, data):
                     app.logger.warning("KVM guest %s has no agent; set the root password from the console", container_id)
                     add_log("warning", f"{name}: KVM guest created; set the root password from the console", "vps")
                 else:
-                    raise RuntimeError("Container was created, but setting its root password failed")
+                    # Keep the new VPS: the user can press "Prepare SSH access"
+                    # on its page. Rolling back here deleted a working server.
+                    add_log("warning", f"{name}: container created, root password could not be set yet "
+                                       f"({' '.join(str(password_output or '').split())[-160:]}); use Prepare SSH access",
+                            "vps")
         else:
             result, status = call_node_api(
                 node["node_url"], node["api_key"],
                 f"/api/container/{container_id}/regen-ssh", method="POST", data={"method": "sshx"}
             )
             if status != 200 or result.get("error"):
-                if vps_type == "nonkvm":
-                    app.logger.warning("Non-KVM node %s could not provision credentials", node["name"])
-                else:
-                    raise RuntimeError("Container was created, but the remote agent could not provision credentials")
+                app.logger.warning("Node %s could not provision credentials for %s: %s",
+                                   node["name"], name, (result or {}).get("error"))
+                add_log("warning", f"{name}: created, but the node could not prepare SSH yet; "
+                                   f"use Prepare SSH access", "vps")
             password = result.get("password") or password
             ssh_link = result.get("ssh_command") or ""
 
@@ -16199,22 +16517,41 @@ def _create_vps_for_user(user, data):
             except Exception as exc:
                 app.logger.warning("Direct SSH setup failed for %s: %s", name, exc)
                 add_log("warning", f"{name}: direct SSH could not be prepared ({exc})", "vps")
+        pinggy_used = bool(ssh_host and _omega_is_pinggy_host(ssh_host))
+        if ssh_host and ssh_port and not pinggy_used and _omega_pinggy_enabled():
+            _omega_report(data, 90, "Creating the Pinggy tunnel (Termius host:port)…", vps_type=vps_type)
+            try:
+                local_ssh_port = int(ssh_port)
+                _pg_host, _pg_port = _omega_pinggy_expose(node, container_id, local_ssh_port)
+                if _pg_host and _pg_port:
+                    _store_vps_ssh(vps_id, _pg_host, _pg_port, password, local_port=local_ssh_port)
+                    ssh_host, ssh_port, pinggy_used = _pg_host, str(_pg_port), True
+            except Exception as exc:
+                app.logger.warning("Pinggy tunnel failed for %s: %s", name, exc)
+                add_log("warning", f"{name}: Pinggy tunnel failed ({exc}); using the node IP", "vps")
         if ssh_host and ssh_port:
-            _open_ssh_firewall_port(ssh_port)
-            _store_vps_ssh(vps_id, ssh_host, ssh_port, password)
+            if not pinggy_used:
+                _open_ssh_firewall_port(ssh_port)
+                _store_vps_ssh(vps_id, ssh_host, ssh_port, password)
             ssh_link = f"ssh root@{ssh_host} -p {ssh_port}"
             try:
                 conn.execute("UPDATE vps SET ssh_command=? WHERE id=?", (ssh_link, vps_id))
                 conn.commit()
             except Exception:
                 app.logger.exception("Could not store the SSH command for VPS %s", vps_id)
-        _omega_report(data, 92, "Creating the browser SSHX link…", vps_type=vps_type)
-        sshx_link = _omega_create_sshx_for_new_vps(
-            vps_id, vps_type,
-            report=lambda pct, msg: _omega_report(
-                data, 92 + int(max(0, min(100, int(pct))) * 7 / 100.0), msg,
-                vps_type=vps_type),
-        )
+        if pinggy_used:
+            # The Pinggy host:port is the connection users want (Termius/ssh);
+            # skipping the slow SSHX step makes the create finish much sooner.
+            # The browser SSHX link can still be made from the VPS page.
+            sshx_link = ""
+        else:
+            _omega_report(data, 92, "Creating the browser SSHX link…", vps_type=vps_type)
+            sshx_link = _omega_create_sshx_for_new_vps(
+                vps_id, vps_type,
+                report=lambda pct, msg: _omega_report(
+                    data, 92 + int(max(0, min(100, int(pct))) * 7 / 100.0), msg,
+                    vps_type=vps_type),
+            )
         if sshx_link:
             ssh_link = sshx_link
             try:
@@ -17413,6 +17750,8 @@ def omega_start_background_workers():
         threading.Thread(target=_omega_bot_heartbeat, name="omega-bot-heartbeat", daemon=True).start()
     if not any(t.name == "omega-bot-restart-watch" and t.is_alive() for t in threading.enumerate()):
         threading.Thread(target=_omega_bot_watch_restart, name="omega-bot-restart-watch", daemon=True).start()
+    if not any(t.name == "omega-pinggy-watch" and t.is_alive() for t in threading.enumerate()):
+        threading.Thread(target=_omega_pinggy_watch_loop, name="omega-pinggy-watch", daemon=True).start()
 
 
 # Dynamic Incus aliases are also accepted by the existing create helper.
@@ -21267,7 +21606,54 @@ _OMEGA_CREATE_UI = r"""
 #omega-create-progress.done .ocp-bar i{background:linear-gradient(90deg,#34d399,#22d3ee);animation:none}
 #omega-create-progress.done .ocp-bar i::after{display:none}
 </style>
+<style id="omega-create-fullscreen-style">
+#omega-create-progress{background:#05030d;backdrop-filter:none;-webkit-backdrop-filter:none;overflow:hidden;align-items:stretch;justify-content:stretch;transition:opacity .35s ease}
+#omega-create-progress .ocp-bg{position:absolute;inset:0;overflow:hidden;z-index:0;pointer-events:none}
+#omega-create-progress .ocp-orb{position:absolute;border-radius:50%;filter:blur(80px);opacity:.5;animation:ocp-float 16s ease-in-out infinite}
+#omega-create-progress .ocp-o1{width:52vmax;height:52vmax;left:-14vmax;top:-18vmax;background:#7c3aed}
+#omega-create-progress .ocp-o2{width:46vmax;height:46vmax;right:-12vmax;bottom:-16vmax;background:#0ea5e9;animation-delay:-6s}
+#omega-create-progress .ocp-o3{width:30vmax;height:30vmax;left:38%;top:30%;background:#db2777;opacity:.28;animation-delay:-11s}
+#omega-create-progress .ocp-grid{position:absolute;left:-50%;right:-50%;bottom:-12%;height:70%;background-image:linear-gradient(rgba(168,85,247,.22) 1px,transparent 1px),linear-gradient(90deg,rgba(34,211,238,.18) 1px,transparent 1px);background-size:60px 60px;transform:perspective(520px) rotateX(64deg);transform-origin:50% 100%;animation:ocp-grid 4.5s linear infinite;-webkit-mask-image:linear-gradient(transparent,#000 55%);mask-image:linear-gradient(transparent,#000 55%)}
+#omega-create-progress .ocp-scan{position:absolute;left:0;right:0;height:140px;top:-140px;background:linear-gradient(180deg,transparent,rgba(34,211,238,.08),transparent);animation:ocp-scan 6s linear infinite}
+#omega-create-progress .ocp-particles i{position:absolute;bottom:-12px;border-radius:50%;background:#c4b5fd;box-shadow:0 0 10px 2px rgba(168,85,247,.7);opacity:0;animation:ocp-rise linear infinite}
+@keyframes ocp-float{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(5vmax,3vmax) scale(1.1)}66%{transform:translate(-3vmax,6vmax) scale(.95)}}
+@keyframes ocp-grid{to{background-position:0 60px}}
+@keyframes ocp-scan{to{transform:translateY(calc(100vh + 280px))}}
+@keyframes ocp-rise{0%{transform:translateY(0) scale(.6);opacity:0}12%{opacity:.9}100%{transform:translateY(-105vh) scale(1.2);opacity:0}}
+#omega-create-progress .ocp-card{position:relative;z-index:1;width:100%;max-width:none;height:100%;border-radius:0;border:0;background:transparent;box-shadow:none;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;padding:5vh 5vw;transform:none;transition:none}
+#omega-create-progress.show .ocp-card{transform:none}
+#omega-create-progress .ocp-card::before{display:none}
+#omega-create-progress .ocp-ring{width:120px;height:120px;margin:0 auto 46px;transform:scale(1.45)}
+#omega-create-progress .ocp-ring b{font-size:30px}
+#omega-create-progress h3{font-size:clamp(26px,4.2vw,44px);letter-spacing:-.8px;margin:0 0 10px;background:linear-gradient(90deg,#67e8f9,#c084fc,#f9a8d4);-webkit-background-clip:text;background-clip:text;color:transparent}
+#omega-create-progress .ocp-step{font-size:clamp(13px,1.6vw,17px);min-height:28px;max-width:min(720px,90vw);margin-bottom:26px}
+#omega-create-progress .ocp-stages{display:flex;align-items:flex-start;justify-content:center;gap:0;width:min(720px,92vw);margin:0 0 26px;padding:0;list-style:none}
+#omega-create-progress .ocp-stage{flex:1;position:relative;text-align:center;font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:#6f6590;transition:color .4s}
+#omega-create-progress .ocp-stage::before{content:"";display:block;width:14px;height:14px;margin:0 auto 8px;border-radius:50%;background:#1a1330;border:2px solid #3b2f5f;position:relative;z-index:1;transition:all .4s}
+#omega-create-progress .ocp-stage::after{content:"";position:absolute;top:6px;left:calc(50% + 10px);right:calc(-50% + 10px);height:2px;background:#2a2145;transition:background .5s}
+#omega-create-progress .ocp-stage:last-child::after{display:none}
+#omega-create-progress .ocp-stage.on{color:#d8ccff}
+#omega-create-progress .ocp-stage.on::before{background:#a855f7;border-color:#e9d5ff;box-shadow:0 0 14px rgba(168,85,247,.9)}
+#omega-create-progress .ocp-stage.on::after{background:linear-gradient(90deg,#a855f7,#22d3ee)}
+#omega-create-progress .ocp-stage.cur::before{animation:ocp-pulse 1.1s ease-in-out infinite}
+#omega-create-progress.done .ocp-stage::before{background:#34d399;border-color:#a7f3d0;box-shadow:0 0 14px rgba(52,211,153,.8);animation:none}
+#omega-create-progress.done .ocp-stage::after{background:#34d399}
+#omega-create-progress .ocp-bar{width:min(720px,92vw);height:12px}
+#omega-create-progress .ocp-meta{width:min(720px,92vw);font-size:12px}
+#omega-create-progress .ocp-log{width:min(720px,92vw);min-height:88px;max-height:132px;overflow:hidden;margin:14px 0 0;padding:10px 14px;border-radius:12px;background:rgba(0,0,0,.38);border:1px solid rgba(168,85,247,.22);font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;color:#b9e8ff;text-align:left;-webkit-mask-image:linear-gradient(transparent,#000 40%);mask-image:linear-gradient(transparent,#000 40%)}
+#omega-create-progress .ocp-log div{animation:ocp-line .35s ease both;white-space:pre-wrap;word-break:break-word}
+#omega-create-progress .ocp-log div:last-child::after{content:"\2588";margin-left:4px;animation:ocp-blink 1s steps(2) infinite}
+@keyframes ocp-line{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes ocp-blink{50%{opacity:0}}
+#omega-create-progress.done .ocp-log div:last-child::after{display:none}
+#omega-create-progress .ocp-creds,#omega-create-progress .ocp-note,#omega-create-progress .ocp-err,#omega-create-progress .ocp-actions{width:min(720px,92vw)}
+#omega-create-progress .ocp-confetti{position:absolute;top:-12px;width:9px;height:14px;border-radius:2px;z-index:3;pointer-events:none;animation:ocp-fall linear forwards}
+@keyframes ocp-fall{to{transform:translateY(112vh) rotate(720deg);opacity:.9}}
+@media(max-width:560px){ #omega-create-progress .ocp-ring{transform:scale(1.15);margin-bottom:34px}#omega-create-progress .ocp-stage{font-size:9px;letter-spacing:.2px}}
+@media(prefers-reduced-motion:reduce){ #omega-create-progress *{animation-duration:.01ms!important;animation-iteration-count:1!important}}
+</style>
 <div id="omega-create-progress" role="status" aria-live="polite">
+  <div class="ocp-bg"><i class="ocp-orb ocp-o1"></i><i class="ocp-orb ocp-o2"></i><i class="ocp-orb ocp-o3"></i><div class="ocp-grid"></div><div class="ocp-scan"></div><div class="ocp-particles"></div></div>
   <div class="ocp-card">
     <div class="ocp-ring">
       <i class="ocp-halo"></i>
@@ -21276,14 +21662,74 @@ _OMEGA_CREATE_UI = r"""
     </div>
     <h3>Creating your VPS&hellip;</h3>
     <p class="ocp-step">Starting&hellip;</p>
+    <ul class="ocp-stages"><li class="ocp-stage on cur">Queue</li><li class="ocp-stage">Instance</li><li class="ocp-stage">SSH</li><li class="ocp-stage">Pinggy</li><li class="ocp-stage">Ready</li></ul>
     <div class="ocp-bar"><i></i></div>
     <div class="ocp-meta"><span class="ocp-pct">0%</span><span class="ocp-time">0s</span></div>
+    <div class="ocp-log"></div>
     <div class="ocp-creds"></div>
     <p class="ocp-note">Naya VPS (khaas kar Non-KVM) boot hone me 2&ndash;5 minute leta hai, SSH uske baad hi connect hoga. Phir bhi na chale to VPS page par <strong>Reset SSH password</strong> dabayein.</p>
     <div class="ocp-err"></div>
     <div class="ocp-actions"><button type="button" class="primary" data-act="retry">Try again</button><button type="button" data-act="close">Close</button></div>
   </div>
 </div>
+<script>
+(function(){
+  var box = document.getElementById('omega-create-progress');
+  if (!box || box.__fx) return;
+  box.__fx = true;
+  var wrap = box.querySelector('.ocp-particles');
+  for (var n = 0; n < 46; n++) {
+    var dot = document.createElement('i');
+    var size = 2 + Math.random() * 4;
+    dot.style.cssText = 'left:' + (Math.random() * 100) + '%;width:' + size + 'px;height:' + size + 'px;animation-duration:' + (7 + Math.random() * 11) + 's;animation-delay:-' + (Math.random() * 14) + 's';
+    wrap.appendChild(dot);
+  }
+  var pct = box.querySelector('.ocp-pct');
+  var step = box.querySelector('.ocp-step');
+  var log = box.querySelector('.ocp-log');
+  var stages = [].slice.call(box.querySelectorAll('.ocp-stage'));
+  var floors = [0, 16, 60, 86, 100];
+  var lastLine = '';
+  function sync() {
+    var value = parseInt(pct.textContent, 10) || 0;
+    var finished = box.classList.contains('done');
+    stages.forEach(function (el, i) {
+      var on = finished || value >= floors[i];
+      el.classList.toggle('on', on);
+      el.classList.toggle('cur', !finished && on && (i === stages.length - 1 || value < floors[i + 1]));
+    });
+  }
+  function burst() {
+    var colors = ['#67e8f9', '#c084fc', '#f9a8d4', '#34d399', '#fde68a'];
+    for (var k = 0; k < 90; k++) {
+      var piece = document.createElement('i');
+      piece.className = 'ocp-confetti';
+      piece.style.left = (Math.random() * 100) + '%';
+      piece.style.background = colors[k % colors.length];
+      piece.style.animationDuration = (2.2 + Math.random() * 2.4) + 's';
+      piece.style.animationDelay = (Math.random() * 0.8) + 's';
+      box.appendChild(piece);
+      (function (el) { setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 6000); })(piece);
+    }
+  }
+  new MutationObserver(sync).observe(pct, {childList: true, characterData: true, subtree: true});
+  new MutationObserver(function () {
+    var text = (step.textContent || '').trim();
+    if (!text || text === lastLine) return;
+    lastLine = text;
+    var line = document.createElement('div');
+    line.textContent = '\u203A ' + text;
+    log.appendChild(line);
+    while (log.children.length > 6) log.removeChild(log.firstChild);
+  }).observe(step, {childList: true, characterData: true, subtree: true});
+  new MutationObserver(function () {
+    if (box.classList.contains('done') && !box.__celebrated) { box.__celebrated = true; burst(); }
+    if (!box.classList.contains('show')) { box.__celebrated = false; log.innerHTML = ''; lastLine = ''; }
+    sync();
+  }).observe(box, {attributes: true, attributeFilter: ['class']});
+  sync();
+})();
+</script>
 <script>
 (function(){
   if (window.__omegaCreateProgressUI) return;

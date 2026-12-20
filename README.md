@@ -310,3 +310,19 @@ KVM or non-KVM.
 ## Verification
 
 See `VERIFY.md` for the build checks. Host-level KVM, Incus daemon, storage quota behavior and guest-OS boot support must still be validated on the target server because those depend on the actual hardware, kernel and virtualization environment.
+
+## Pinggy SSH, port forwarding and node connect (latest changes)
+
+- **SSH via Pinggy**: every new VPS gets a public `host:port` from a Pinggy TCP tunnel
+  (`ssh root@xxxx.a.free.pinggy.link -p 41234`) - paste it into Termius/PuTTY like a normal VPS.
+  It works behind NAT, no public IPv4 needed. The panel keeps the tunnel alive and updates the
+  address when Pinggy recycles it. Optional paid token: put it in `/etc/omega-panel/pinggy-token`
+  (or `PINGGY_TOKEN`) so the address never changes. Disable with `OMEGA_PINGGY=0`.
+  The host needs `openssh-client` (installed by setup.sh / node installer).
+- **Port forwarding**: TCP, UDP or both. Presets: Minecraft Java (25565/TCP) and Bedrock (19132/UDP).
+  If the requested external port is busy the panel assigns another free one and shows it.
+  Hosts without a public IPv4 get a Pinggy address for forwarded ports as well.
+- **Nodes**: the panel now answers `POST /api/nodes/enroll`, which `vizion.sh --node-connect`
+  calls. Before, that route did not exist, so every node stayed "pending".
+- **Creating a VPS**: a failed SSH/password step no longer deletes the freshly built VPS; press
+  *Prepare SSH access* on its page. The create dialog is a full-screen animated scene.
