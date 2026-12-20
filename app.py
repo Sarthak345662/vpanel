@@ -974,6 +974,26 @@ def _omega_pinggy_enabled():
         return False
 
 
+def _omega_truthy(value, default=True):
+    """Parse a Yes/No form value ('yes', '1', 'on', True ...)."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "y", "on", "enable", "enabled")
+
+
+def _omega_vps_pinggy_on(vps_row):
+    """Is Pinggy turned on for this VPS (and available on this panel)?"""
+    if not _omega_pinggy_enabled():
+        return False
+    try:
+        value = vps_row["pinggy_enabled"] if "pinggy_enabled" in vps_row.keys() else None
+    except Exception:
+        value = None
+    return value is None or str(value).strip() not in ("0", "")
+
+
 def _omega_pinggy_expose(node, key, local_port, proto="tcp", restart=False):
     """Return ``(host, port)`` of a pinggy tunnel to ``local_port`` on the node."""
     local_port = int(local_port)
@@ -1007,7 +1027,8 @@ def _omega_pinggy_refresh_all():
             "SELECT v.id, v.container_id, v.ssh_host, v.ssh_port, v.ssh_command, v.ssh_local_port, "
             "n.node_url, n.api_key, COALESCE(n.is_local,1) AS is_local "
             "FROM vps v LEFT JOIN nodes n ON n.id = v.node_id "
-            "WHERE COALESCE(v.ssh_local_port,'') != '' AND COALESCE(v.status,'') != 'deleted'").fetchall()
+            "WHERE COALESCE(v.ssh_local_port,'') != '' AND COALESCE(v.status,'') != 'deleted' "
+            "AND COALESCE(v.pinggy_enabled,1) != 0").fetchall()
     finally:
         conn.close()
     for row in rows:
@@ -1023,8 +1044,13 @@ def _omega_pinggy_refresh_all():
             command = "ssh root@%s -p %s" % (host, port)
             conn = get_db()
             try:
-                conn.execute("UPDATE vps SET ssh_host=?, ssh_port=?, ssh_command=? WHERE id=?",
-                             (host, str(port), command, row["id"]))
+                if "sshx.io" in str(row["ssh_command"] or ""):
+                    # Keep the browser-terminal (SSHX) link; only the host/port changed.
+                    conn.execute("UPDATE vps SET ssh_host=?, ssh_port=? WHERE id=?",
+                                 (host, str(port), row["id"]))
+                else:
+                    conn.execute("UPDATE vps SET ssh_host=?, ssh_port=?, ssh_command=? WHERE id=?",
+                                 (host, str(port), command, row["id"]))
                 conn.commit()
             finally:
                 conn.close()
@@ -1069,7 +1095,7 @@ def _ssh_password_works(port, password, timeout=45):
     return False, detail or ("ssh exited with %s" % code)
 
 
-def _provision_ssh_access(vps_id, repair=False, report=None):
+def _provision_ssh_access(vps_id, repair=False, report=None, reconnect=False):
     """Give a VPS a real host:port + root password for Termius/ssh.
 
     Stores what it finds on the VPS row and returns
@@ -1196,10 +1222,12 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
     _open_ssh_firewall_port(port)
     local_ssh_port = int(port or 0)
     pinggy_addr = None
-    if local_ssh_port and _omega_pinggy_enabled():
-        _say(86, "Creating the Pinggy tunnel (public host:port)\u2026")
+    if local_ssh_port and _omega_vps_pinggy_on(vps):
+        _say(86, "Connecting the Pinggy tunnel (public host:port)\u2026")
         try:
-            pinggy_addr = _omega_pinggy_expose(node, container_id, local_ssh_port, restart=bool(repair))
+            # A repair / "Reset SSH password" keeps the running tunnel, and with it the
+            # address the user already copied. Only an explicit reconnect makes a new one.
+            pinggy_addr = _omega_pinggy_expose(node, container_id, local_ssh_port, restart=bool(reconnect))
         except Exception as exc:
             app.logger.warning("Pinggy tunnel failed for %s: %s", container_id, exc)
             add_log("warning", "%s: Pinggy tunnel failed (%s); using the node IP instead" % (container_id, exc), "vps")
@@ -1228,6 +1256,51 @@ def _provision_ssh_access(vps_id, repair=False, report=None):
     _say(100, "SSH ready")
     return {"host": host, "port": port, "password": password,
             "command": "ssh root@%s -p %s" % (host, port)}
+
+
+def _omega_pinggy_reconnect(vps_id, report=None):
+    """Restart the Pinggy tunnel of one VPS and store the new public address."""
+    def _say(progress, message):
+        if report is not None:
+            try:
+                report(progress, message)
+            except Exception:
+                app.logger.debug("Pinggy progress hook failed", exc_info=True)
+
+    vps, node = get_node_for_vps(vps_id)
+    if not vps:
+        raise RuntimeError("VPS was not found")
+    if not _omega_vps_pinggy_on(vps):
+        raise RuntimeError("The Pinggy tunnel is turned off for this VPS. Turn it on first.")
+    container_id = str(vps["container_id"] or "").strip()
+    try:
+        local_port = int(str(vps["ssh_local_port"] or "").strip() or 0)
+    except (TypeError, ValueError):
+        local_port = 0
+    if not container_id or not local_port:
+        # No tunnel was ever created: the full SSH preparation creates it.
+        _say(20, "No tunnel yet \u2014 preparing SSH access first\u2026")
+        return _provision_ssh_access(vps_id, repair=False, report=report, reconnect=True)
+    _say(25, "Stopping the old Pinggy tunnel\u2026")
+    _say(50, "Starting a fresh Pinggy tunnel\u2026")
+    host, port = _omega_pinggy_expose(node, container_id, local_port, restart=True)
+    if not host or not port:
+        raise RuntimeError("Pinggy did not return a new address. Try again in a moment.")
+    _say(90, "Saving the new SSH address\u2026")
+    conn = get_db()
+    try:
+        conn.execute("UPDATE vps SET ssh_host=?, ssh_port=? WHERE id=?", (host, str(port), int(vps_id)))
+        row = conn.execute("SELECT ssh_command, ssh_password FROM vps WHERE id=?", (int(vps_id),)).fetchone()
+        if "sshx.io" not in str((row["ssh_command"] if row else "") or ""):
+            conn.execute("UPDATE vps SET ssh_command=? WHERE id=?",
+                         ("ssh root@%s -p %s" % (host, port), int(vps_id)))
+        conn.commit()
+    finally:
+        conn.close()
+    _say(100, "Tunnel reconnected")
+    return {"host": host, "port": port, "password": str((row["ssh_password"] if row else "") or ""),
+            "command": "ssh root@%s -p %s" % (host, port)}
+
 
 def lxc_stop(name, timeout=60):
     code, resp = _lxd_request('PUT', f"/1.0/instances/{name}/state?wait=600", data={'action': 'stop', 'timeout': timeout})
@@ -3895,6 +3968,14 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                     </select>
                 </div>
                 <div class="form-group">
+                    <label>Pinggy tunnel access</label>
+                    <select name="pinggy" class="form-control">
+                        <option value="yes" selected>Yes &mdash; public Pinggy SSH address (with Reconnect tunnel)</option>
+                        <option value="no">No &mdash; use the node's own IP and port</option>
+                    </select>
+                    <p class="text-dim" style="font-size:10px;margin-top:4px;">Choose Yes to reach the VPS over SSH even behind NAT. The VPS page then shows a <strong>Reconnect tunnel</strong> button that creates a fresh address on demand. Copying the SSH command never creates a new one.</p>
+                </div>
+                <div class="form-group">
                     <label>Max Backups (0 = disabled)</label>
                     <input type="number" name="max_backups" class="form-control" value="0" min="0" max="10">
                     <p class="text-dim" style="font-size:10px;margin-top:4px;">How many backups the user can create for this VPS</p>
@@ -4176,7 +4257,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Node: <strong>{{ node_name or 'not assigned' }}</strong></p>
                             {% if vps['ssh_host'] and vps['ssh_port'] %}
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Use these details in Termius, PuTTY or any SSH client.</p>
-                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Termius me <strong>Host</strong> me yahi IP daalein (panel domain nahi chalta) aur <strong>Port</strong> me yahi number &mdash; server port 22 par SSH nahi sun raha.</p>
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">In Termius, enter exactly this address as the <strong>Host</strong> (the panel domain will not work) and this number as the <strong>Port</strong> &mdash; SSH is not listening on port 22 of the server.</p>
                             <div class="cred-grid">
                                 <div><div class="text-dim" style="font-size:11px;">Host / IP</div><code>{{ vps['ssh_host'] }}</code></div>
                                 <div><div class="text-dim" style="font-size:11px;">Port</div><code>{{ vps['ssh_port'] }}</code></div>
@@ -4188,10 +4269,31 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             {% else %}
                             <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
                             {% endif %}
-                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">SSH connect na ho to 2&ndash;5 minute baad retry karein (naya VPS boot ho raha hota hai). Phir bhi fail ho to neeche se password reset karein &mdash; yeh guest ka SSH password-login dobara set karta hai.</p>
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">If SSH does not connect, retry after 2&ndash;5 minutes (a new VPS is still booting). If it still fails, reset the password below &mdash; this re-applies SSH password login inside the guest.</p>
                             <form method="POST" class="js-ssh-job" data-ssh-job-url="/admin/vps/{{ vps['id'] }}/ssh-job" action="{{ url_for('admin_vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
                             </form>
+                            {% set pg_on = (vps['pinggy_enabled'] is none) or (vps['pinggy_enabled']|string not in ['0', '']) %}
+                            <div class="pinggy-box" style="margin:0 0 14px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--bg-input);">
+                                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                                    <strong style="font-size:13px;">Pinggy tunnel</strong>
+                                    <span class="status {{ 'status-running' if pg_on else 'status-stopped' }}" style="font-size:11px;">{{ 'ON' if pg_on else 'OFF' }}</span>
+                                </div>
+                                <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Copying the SSH command never creates a new address. Press <strong>Reconnect tunnel</strong> only when the current address stops working or you want a new one.</p>
+                                {% if pg_on %}
+                                <form method="POST" class="js-ssh-job" data-ssh-job-url="/admin/vps/{{ vps['id'] }}/pinggy-reconnect" action="/admin/vps/{{ vps['id'] }}/pinggy-reconnect" style="margin-bottom:8px;">
+                                    <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">Reconnect tunnel (new SSH address)</button>
+                                </form>
+                                {% endif %}
+                                <form method="POST" action="/admin/vps/{{ vps['id'] }}/pinggy-toggle" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                                    <label style="font-size:12px;flex:1 1 100%;">Pinggy access</label>
+                                    <select name="enabled" class="form-control" style="flex:1 1 120px;min-width:0;">
+                                        <option value="1" {{ 'selected' if pg_on else '' }}>Yes</option>
+                                        <option value="0" {{ '' if pg_on else 'selected' }}>No</option>
+                                    </select>
+                                    <button class="btn btn-ghost btn-sm" type="submit" style="flex:1 1 100px;">Save</button>
+                                </form>
+                            </div>
                             <div class="card-title">
                                 <svg width="18" height="18"><use href="#icon-terminal"/></svg>
                                 Browser Terminal (SSHX)
@@ -4809,7 +4911,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Node: <strong>{{ node_name or 'not assigned' }}</strong></p>
                             {% if vps['ssh_host'] and vps['ssh_port'] %}
                             <p class="text-dim" style="font-size:12px;margin-bottom:8px;">Use these details in Termius, PuTTY or any SSH client.</p>
-                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Termius me <strong>Host</strong> me yahi IP daalein (panel domain nahi chalta) aur <strong>Port</strong> me yahi number &mdash; server port 22 par SSH nahi sun raha.</p>
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">In Termius, enter exactly this address as the <strong>Host</strong> (the panel domain will not work) and this number as the <strong>Port</strong> &mdash; SSH is not listening on port 22 of the server.</p>
                             <div class="cred-grid">
                                 <div><div class="text-dim" style="font-size:11px;">Host / IP</div><code>{{ vps['ssh_host'] }}</code></div>
                                 <div><div class="text-dim" style="font-size:11px;">Port</div><code>{{ vps['ssh_port'] }}</code></div>
@@ -4821,10 +4923,31 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                             {% else %}
                             <p class="text-dim" style="font-size:13px;">No direct SSH details yet. Prepare SSH access and the panel shows the IP, port and root password for Termius.</p>
                             {% endif %}
-                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">SSH connect na ho to 2&ndash;5 minute baad retry karein (naya VPS boot ho raha hota hai). Phir bhi fail ho to neeche se password reset karein &mdash; yeh guest ka SSH password-login dobara set karta hai.</p>
+                            <p class="text-dim" style="font-size:11px;margin:0 0 8px;">If SSH does not connect, retry after 2&ndash;5 minutes (a new VPS is still booting). If it still fails, reset the password below &mdash; this re-applies SSH password login inside the guest.</p>
                             <form method="POST" class="js-ssh-job" data-ssh-job-url="/vps/{{ vps['id'] }}/ssh-job" action="{{ url_for('vps_ssh_setup', vps_id=vps['id']) }}" style="margin-bottom:14px;">
                                 <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">{% if vps['ssh_host'] and vps['ssh_port'] %}Reset SSH password{% else %}Prepare SSH access{% endif %}</button>
                             </form>
+                            {% set pg_on = (vps['pinggy_enabled'] is none) or (vps['pinggy_enabled']|string not in ['0', '']) %}
+                            <div class="pinggy-box" style="margin:0 0 14px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--bg-input);">
+                                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                                    <strong style="font-size:13px;">Pinggy tunnel</strong>
+                                    <span class="status {{ 'status-running' if pg_on else 'status-stopped' }}" style="font-size:11px;">{{ 'ON' if pg_on else 'OFF' }}</span>
+                                </div>
+                                <p class="text-dim" style="font-size:11px;margin:0 0 8px;">Copying the SSH command never creates a new address. Press <strong>Reconnect tunnel</strong> only when the current address stops working or you want a new one.</p>
+                                {% if pg_on %}
+                                <form method="POST" class="js-ssh-job" data-ssh-job-url="/vps/{{ vps['id'] }}/pinggy-reconnect" action="/vps/{{ vps['id'] }}/pinggy-reconnect" style="margin-bottom:8px;">
+                                    <button class="btn btn-primary btn-sm" type="submit" style="width:100%;">Reconnect tunnel (new SSH address)</button>
+                                </form>
+                                {% endif %}
+                                <form method="POST" action="/vps/{{ vps['id'] }}/pinggy-toggle" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                                    <label style="font-size:12px;flex:1 1 100%;">Pinggy access</label>
+                                    <select name="enabled" class="form-control" style="flex:1 1 120px;min-width:0;">
+                                        <option value="1" {{ 'selected' if pg_on else '' }}>Yes</option>
+                                        <option value="0" {{ '' if pg_on else 'selected' }}>No</option>
+                                    </select>
+                                    <button class="btn btn-ghost btn-sm" type="submit" style="flex:1 1 100px;">Save</button>
+                                </form>
+                            </div>
                             <div class="card-title">
                                 <svg width="18" height="18"><use href="#icon-terminal"/></svg>
                                 Browser Terminal (SSHX)
@@ -5784,7 +5907,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                                     <option value="minecraft">Minecraft (Java) &mdash; 25565/TCP</option>
                                     <option value="bedrock">Minecraft (Bedrock) &mdash; 19132/UDP</option>
                                 </select>
-                                <p class="text-dim" style="font-size:10px;margin-top:4px;">Java = 25565/TCP, Bedrock = 19132/UDP. Agar wo port busy ho to panel khud dusra free port de deta hai (join address me wahi dikhega).</p>
+                                <p class="text-dim" style="font-size:10px;margin-top:4px;">Java = 25565/TCP, Bedrock = 19132/UDP. If that port is busy, the panel picks another free port automatically (the join address will show it).</p>
                             </div>
                             <div class="form-group">
                                 <label>Port (inside VPS)</label>
@@ -5795,7 +5918,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                         <div class="form-group">
                             <label>External port (optional)</label>
                             <input type="number" name="external_port" id="pf-external" class="form-control" placeholder="blank = panel picks one" min="1" max="65535">
-                            <p class="text-dim" style="font-size:10px;margin-top:4px;">Join/connect address isi port par banega. Minecraft preset ke saath blank chhodein to 25565 try hota hai.</p>
+                            <p class="text-dim" style="font-size:10px;margin-top:4px;">The join/connect address uses this port. With the Minecraft preset, leave it blank to try 25565.</p>
                         </div>
                         <button type="submit" class="btn btn-primary" style="width:100%;">
                             <svg width="14" height="14"><use href="#icon-plus"/></svg>
@@ -5803,7 +5926,7 @@ EMBEDDED_TEMPLATES = {'icons.html': """<svg xmlns="http://www.w3.org/2000/svg" s
                         </button>
                     </form>
                     <p class="text-dim" style="font-size:11px;margin-top:8px;">
-                        TCP mode server ke public IP par port kholta hai (Minecraft: <code style="background:var(--bg-input);padding:2px 6px;border-radius:4px;">IP:port</code> se join karein). VPS ke andar bhi port khula hona chahiye (<code>ufw allow 25565/tcp</code>). HTTP mode Serveo URL banata hai.
+                        TCP mode opens the port on the server's public IP (Minecraft: join with <code style="background:var(--bg-input);padding:2px 6px;border-radius:4px;">IP:port</code>). The port must also be open inside the VPS (<code>ufw allow 25565/tcp</code>). HTTP mode creates a Serveo URL.
                     </p>
                     <script>
                     (function () {
@@ -10918,6 +11041,15 @@ tr:hover td {
     .modal-box, .modal-content { max-height: 88vh; overflow-y: auto; }
 }
 
+@media (max-width: 768px) {
+    .modal { width: 96vw !important; max-width: 96vw !important; max-height: 92vh; overflow-y: auto; }
+    .form-row { grid-template-columns: 1fr !important; flex-direction: column; }
+    .pinggy-box form { flex-direction: column; align-items: stretch !important; }
+    .pinggy-box select, .pinggy-box .btn { width: 100%; }
+    table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .page-header { flex-wrap: wrap; gap: 8px; }
+    .cred-grid code, .ssh-box code { overflow-wrap: anywhere; word-break: break-all; }
+}
 @media (max-width: 480px) {
     .page { padding: 12px; }
     .topbar { padding: 0 10px; }
@@ -11056,7 +11188,7 @@ function populateEditModal(id, name, hostname, nodeUrl, apiKey, maxVps, isLocal)
 (function () {
     if (window.__vizionSshJob) return;
     window.__vizionSshJob = true;
-    var box = null, timer = null, done = false, startedAt = 0;
+    var box = null, timer = null, done = false, startedAt = 0, succeeded = false;
 
     function copyValue(text, btn) {
         var flash = function () {
@@ -11085,15 +11217,20 @@ function populateEditModal(id, name, hostname, nodeUrl, apiKey, maxVps, isLocal)
             '<button type="button" class="vizion-overlay-close">Close</button>' +
             '</div>';
         document.body.appendChild(box);
-        box.querySelector('.vizion-overlay-close').addEventListener('click', hide);
+        box.querySelector('.vizion-overlay-close').addEventListener('click', function () {
+            hide();
+            // Show the freshly stored host / port / password on the page behind.
+            if (succeeded) window.location.reload();
+        });
         return box;
     }
 
-    function show() {
+    function show(title) {
         var el = ensure();
         done = false;
+        succeeded = false;
         el.className = 'vizion-overlay';
-        el.querySelector('h4').textContent = 'Preparing SSH access\u2026';
+        el.querySelector('h4').textContent = title || 'Preparing SSH access\u2026';
         el.querySelector('.vizion-overlay-step').textContent = 'Starting\u2026';
         el.querySelector('.vizion-overlay-bar i').style.width = '8%';
         el.querySelector('.vizion-ssh-creds').innerHTML = '';
@@ -11152,10 +11289,12 @@ function populateEditModal(id, name, hostname, nodeUrl, apiKey, maxVps, isLocal)
         if (job.message) el.querySelector('.vizion-overlay-step').textContent = job.message;
         if (job.status === 'done') {
             done = true;
+            succeeded = true;
             el.classList.add('done');
-            el.querySelector('h4').textContent = 'SSH ready \u2014 Termius details';
+            el.querySelector('h4').textContent = /reconnect/i.test(job.message || '')
+                ? 'Tunnel reconnected \u2014 new address' : 'SSH ready \u2014 Termius details';
             el.querySelector('.vizion-overlay-step').textContent =
-                'Host me yahi IP, port me yahi number aur user root daalein.';
+                'Use this host, this port and the user root in your SSH client.';
             el.querySelector('.vizion-overlay-bar i').style.width = '100%';
             var creds = job.credentials || {};
             el.querySelector('.vizion-ssh-creds').innerHTML = '';
@@ -11208,7 +11347,7 @@ function populateEditModal(id, name, hostname, nodeUrl, apiKey, maxVps, isLocal)
         ev.stopPropagation();
         btn.disabled = true;
         startedAt = Date.now();
-        show();
+        show(/pinggy-reconnect/.test(url) ? 'Reconnecting the Pinggy tunnel\u2026' : null);
         fetch(url, {
             method: 'POST',
             credentials: 'same-origin',
@@ -11600,7 +11739,7 @@ def init_db():
         )
     """)
     conn.commit()
-    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', []), ("ALTER TABLE port_forwards ADD COLUMN protocol TEXT DEFAULT 'tcp'", []), ("ALTER TABLE port_forwards ADD COLUMN label TEXT DEFAULT ''", []), ('ALTER TABLE vps ADD COLUMN ssh_local_port TEXT DEFAULT ""', [])]
+    migrations = [("ALTER TABLE settings ADD COLUMN port_forwarding_method TEXT DEFAULT 'serveo'", []), ("ALTER TABLE settings ADD COLUMN public_ipv4 TEXT DEFAULT ''", []), ("ALTER TABLE port_forwards ADD COLUMN method TEXT DEFAULT 'serveo'", []), ('ALTER TABLE port_forwards ADD COLUMN socat_pid INTEGER DEFAULT NULL', []), ('ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0', []), ("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'", []), ("ALTER TABLE settings ADD COLUMN icon_path TEXT DEFAULT ''", []), ('ALTER TABLE settings ADD COLUMN rate_limit_auth INTEGER DEFAULT 10', []), ('ALTER TABLE settings ADD COLUMN rate_limit_api INTEGER DEFAULT 60', []), ('ALTER TABLE settings ADD COLUMN rate_limit_heavy INTEGER DEFAULT 5', []), ('ALTER TABLE vps ADD COLUMN max_backups INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN expires_at TIMESTAMP DEFAULT NULL', []), ('ALTER TABLE settings ADD COLUMN default_vps_days INTEGER DEFAULT 0', []), ('ALTER TABLE vps ADD COLUMN ssh_password TEXT DEFAULT NULL', []), ('ALTER TABLE vps ADD COLUMN ssh_host TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN ssh_port TEXT DEFAULT ""', []), ("ALTER TABLE port_forwards ADD COLUMN protocol TEXT DEFAULT 'tcp'", []), ("ALTER TABLE port_forwards ADD COLUMN label TEXT DEFAULT ''", []), ('ALTER TABLE vps ADD COLUMN ssh_local_port TEXT DEFAULT ""', []), ('ALTER TABLE vps ADD COLUMN pinggy_enabled INTEGER DEFAULT 1', [])]
     for sql, params in migrations:
         try:
             conn.execute(sql, params)
@@ -11957,16 +12096,16 @@ def start_ssh_tunnel_local(listen_port, target_port, ssh_port, password, target_
     import signal
     ssh = shutil.which("ssh")
     if not ssh:
-        raise RuntimeError("Panel host par ssh client nahi hai. "
-                           "'apt-get install -y openssh-client' chalayein.")
+        raise RuntimeError("The panel host has no ssh client. "
+                           "Run 'apt-get install -y openssh-client'.")
     try:
         listen_port = int(listen_port)
         target_port = int(target_port)
         ssh_port = int(ssh_port or 0)
     except (TypeError, ValueError):
-        raise RuntimeError("Port forward ke liye port values valid nahi hain.")
+        raise RuntimeError("The port values for the port forward are not valid.")
     if not ssh_port:
-        raise RuntimeError("Non-KVM VPS ka SSH port nahi mila. Pehle 'Reset SSH password' dabayein.")
+        raise RuntimeError("The Non-KVM VPS has no SSH port yet. Press 'Reset SSH password' first.")
     askpass = "/tmp/vizion-fwd-%d.askpass" % listen_port
     pidfile = "/tmp/socat_%d.pid" % listen_port
     logfile = "/tmp/socat_%d.log" % listen_port
@@ -11982,7 +12121,7 @@ def start_ssh_tunnel_local(listen_port, target_port, ssh_port, password, target_
             handle.write('#!/bin/sh\nprintf "%s\\n" "$VIZION_FWD_PASSWORD"\n')
         os.chmod(askpass, 0o700)
     except OSError as exc:
-        raise RuntimeError("SSH askpass helper nahi ban saka: %s" % exc)
+        raise RuntimeError("Could not create the SSH askpass helper: %s" % exc)
     env = dict(os.environ)
     env.update({"VIZION_FWD_PASSWORD": str(password or ""),
                 "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force",
@@ -12013,9 +12152,9 @@ def start_ssh_tunnel_local(listen_port, target_port, ssh_port, password, target_
         os.kill(proc.pid, signal.SIGTERM)
     except OSError:
         pass
-    raise RuntimeError("SSH tunnel se port forward nahi khula"
+    raise RuntimeError("The port forward through the SSH tunnel did not open"
                        + (": " + detail if detail else "")
-                       + ". 'Reset SSH password' dabakar retry karein.")
+                       + ". Press 'Reset SSH password' and try again.")
 
 
 def _udp_listening(port):
@@ -12054,9 +12193,9 @@ def _start_local_forward(container_id, external_port, container_ip, local_port, 
             time.sleep(0.5)
     if not shutil.which("socat"):
         raise RuntimeError(
-            "Port forward nahi khula: is VPS ke liye Incus proxy device accept nahi hua aur "
-            "panel host par 'socat' bhi install nahi hai. Panel host par "
-            "'sudo apt-get install -y socat' chalayein, phir retry karein.")
+            "The port forward did not open: the Incus proxy device was not accepted for this VPS and "
+            "'socat' is not installed on the panel host either. On the panel host run "
+            "'sudo apt-get install -y socat', then retry.")
     return start_socat_local("0.0.0.0", external_port, container_ip, local_port, protocol)
 
 
@@ -12141,7 +12280,7 @@ def _forward_error_is_busy(exc):
     text = str(exc).lower()
     return any(token in text for token in ("address already in use", "already in use", "in use",
                                            "bind", "could not listen", "busy", "address in use",
-                                           "failed to listen", "port forward nahi khula"))
+                                           "failed to listen", "port forward did not open"))
 
 
 def _omega_start_direct_forward(node, vps, vps_kind, external_port, local_port, proto, public_ipv4):
@@ -12149,8 +12288,8 @@ def _omega_start_direct_forward(node, vps, vps_kind, external_port, local_port, 
     if node['is_local']:
         if vps_kind == 'nonkvm':
             if proto == 'udp':
-                raise RuntimeError("Non-KVM VPS par UDP forward nahi ho sakta (software VM sirf SSH/TCP deta hai). "
-                                   "Bedrock ke liye LXC ya KVM VPS use karein.")
+                raise RuntimeError("UDP forwarding is not possible on a Non-KVM VPS (the software VM only supports SSH/TCP). "
+                                   "Use an LXC or KVM VPS for Bedrock.")
             guest_password, guest_ssh_port = _omega_nonkvm_credentials(vps['container_id'])
             return start_ssh_tunnel_local(external_port, local_port, guest_ssh_port, guest_password)
         container_ip = get_container_ip(vps['container_id'])
@@ -12188,8 +12327,8 @@ def _omega_create_direct_forwards(conn, user_id, vps, node, vps_id, local_port, 
         if _omega_pinggy_enabled():
             via_pinggy = True
         else:
-            raise RuntimeError("Server ka public IPv4 nahi mila. Admin -> Settings -> Public IPv4 me server ka "
-                               "real IP daalein, ya host par 'openssh-client' install karein (Pinggy fallback).")
+            raise RuntimeError("The server's public IPv4 could not be found. Enter the server's "
+                               "real IP under Admin -> Settings -> Public IPv4, or install 'openssh-client' on the host (Pinggy fallback).")
     vps_kind = omega_vps_kind(vps['container_id'])
     protocols = ['tcp', 'udp'] if kind == 'both' else [kind]
     notes, rows, first_external = [], [], None
@@ -12987,6 +13126,7 @@ def check_schedules():
             days = schedule['days']
             if days == 'everyday' or current_day in days.split(','):
                 try:
+                    vps = schedule
                     if schedule['action'] == 'start' and schedule['status'] != 'running':
                         lxc_start(vps['container_id'])
                         conn.execute('UPDATE vps SET status = ? WHERE id = ?', ('running', schedule['vps_id']))
@@ -12996,7 +13136,8 @@ def check_schedules():
                     elif schedule['action'] == 'restart':
                         lxc_restart(vps['container_id'])
                         conn.execute('UPDATE vps SET status = ? WHERE id = ?', ('running', schedule['vps_id']))
-                except:
+                except Exception:
+                    app.logger.warning('Schedule %s failed', schedule['id'], exc_info=True)
                     continue
         conn.commit()
         conn.close()
@@ -13245,13 +13386,17 @@ def kill_process(vps_id):
     access, _ = user_has_vps_access(vps_id, session['user_id'], session.get('is_admin'))
     if not access:
         return (jsonify({'error': 'Not found'}), 404)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     pid = data.get('pid', '')
+    if not re.fullmatch(r'\d{1,9}', str(pid)):
+        return (jsonify({'error': 'Invalid process id'}), 400)
     try:
         if node and not node['is_local']:
             resp, code = call_node_api(node['node_url'], node['api_key'], f"/api/container/{vps['container_id']}/exec", method='POST', data={'command': f"kill -9 {pid}"})
             return jsonify(resp)
-        _, output = lxc_attach(vps['container_id'], f"kill -9 {pid}", user='root')
+        if not re.fullmatch(r'\d{1,9}', str(pid)):
+            return (jsonify({'error': 'Invalid process id'}), 400)
+        exit_code, output = lxc_attach(vps['container_id'], f"kill -9 {pid}", user='root')
         output = output.decode() if isinstance(output, bytes) else str(output)
         return jsonify({'success': exit_code == 0})
     except Exception as e:
@@ -14201,7 +14346,7 @@ def create_port_forward():
                             serveo_url = match.group(0).rstrip('.')
                             break
                 if not serveo_url:
-                    raise Exception('Serveo did not return a URL. The tunnel may have failed to start. Minecraft ke liye Type me TCP chunein.')
+                    raise Exception('Serveo did not return a URL. The tunnel may have failed to start. For Minecraft choose the TCP type.')
                 conn.execute('INSERT INTO port_forwards (user_id, vps_id, local_port, remote_port, serveo_url, method) VALUES (?, ?, ?, ?, ?, ?)', (session['user_id'], vps_id, local_port, 80, serveo_url, 'serveo'))
                 conn.commit()
                 log_activity(session['user_id'], 'create_port_forward', 'port', json.dumps({'vps': vps['container_name'], 'local': local_port, 'url': serveo_url, 'method': 'serveo'}), request.remote_addr)
@@ -15505,8 +15650,10 @@ def local_api_top(container_id):
 @admin_api_required
 def local_api_kill_process(container_id):
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         pid = data.get('pid', '')
+        if not re.fullmatch(r'\d{1,9}', str(pid)):
+            return jsonify({'error': 'Invalid process id'}), 400
         exit_code, output = lxc_attach(container_id, f"kill -9 {pid}")
         return jsonify({'success': exit_code == 0})
     except Exception as e:
@@ -16298,6 +16445,7 @@ def _create_vps_for_user(user, data):
     if vps_type not in ("lxc", "kvm", "nonkvm"):
         vps_type = "lxc"
     nesting = bool(data.get("nesting"))
+    pinggy_wanted = _omega_truthy(data.get("pinggy"), True)
     try:
         from core import vps_types as _vps_types
     except ImportError:  # pragma: no cover - flat layout
@@ -16501,6 +16649,9 @@ def _create_vps_for_user(user, data):
         if "nesting" in existing_columns:
             columns.append("nesting")
             values.append(1 if nesting else 0)
+        if "pinggy_enabled" in existing_columns:
+            columns.append("pinggy_enabled")
+            values.append(1 if pinggy_wanted else 0)
         cur = conn.execute(
             "INSERT INTO vps (%s) VALUES (%s)" % (",".join(columns), ",".join("?" for _ in columns)),
             values
@@ -16518,7 +16669,7 @@ def _create_vps_for_user(user, data):
                 app.logger.warning("Direct SSH setup failed for %s: %s", name, exc)
                 add_log("warning", f"{name}: direct SSH could not be prepared ({exc})", "vps")
         pinggy_used = bool(ssh_host and _omega_is_pinggy_host(ssh_host))
-        if ssh_host and ssh_port and not pinggy_used and _omega_pinggy_enabled():
+        if ssh_host and ssh_port and not pinggy_used and pinggy_wanted and _omega_pinggy_enabled():
             _omega_report(data, 90, "Creating the Pinggy tunnel (Termius host:port)…", vps_type=vps_type)
             try:
                 local_ssh_port = int(ssh_port)
@@ -16676,6 +16827,7 @@ def _admin_create_vps_with_notifications():
         os_type = (request.form.get("os_type") or "").strip()
         vps_type = (request.form.get("vps_type") or "lxc").strip().lower()
         nesting = bool(request.form.get("nesting"))
+        pinggy = _omega_truthy(request.form.get("pinggy"), True)
         if server_type not in ("shared", "dedicated"):
             raise ValueError("Select Shared or Dedicated server type.")
         conn = get_db()
@@ -16694,7 +16846,8 @@ def _admin_create_vps_with_notifications():
                 "os_type": os_type, "ram_mb": ram_mb, "cpu": cpu_cores, "disk_gb": disk_gb,
                 "node_id": node_id, "server_type": server_type, "max_backups": max_backups,
                 "vps_type": vps_type,
-                "nesting": nesting
+                "nesting": nesting,
+                "pinggy": pinggy
             })
         flash(
             f"{server_type.title()} VPS {creds['name']} created for {user['username']}.",
@@ -21279,6 +21432,7 @@ def omega_admin_create_vps():
             'max_backups': int(request.form.get('max_backups') or 0),
             'vps_type': (request.form.get('vps_type') or 'lxc').strip().lower(),
             'nesting': bool(request.form.get('nesting')),
+            'pinggy': _omega_truthy(request.form.get('pinggy'), True),
         }
     except (TypeError, ValueError):
         return jsonify({'error': 'RAM, CPU, disk and backups must be numbers.'}), 400
@@ -21461,7 +21615,7 @@ def omega_admin_vps_sshx_job(vps_id):
 # error and a Close button.
 
 
-def _omega_start_ssh_job(vps_row, owner_id, repair, base_url):
+def _omega_start_ssh_job(vps_row, owner_id, repair, base_url, reconnect=False):
     omega_create_jobs_schema()
     conn = get_db()
     try:
@@ -21470,7 +21624,7 @@ def _omega_start_ssh_job(vps_row, owner_id, repair, base_url):
                                            status, progress, message)
                VALUES (?,?,?,?,?,?,?)""",
             (owner_id, vps_row["user_id"], vps_row["id"], "ssh", "running", 6,
-             "Preparing SSH access\u2026"),
+             "Reconnecting the Pinggy tunnel\u2026" if reconnect else "Preparing SSH access\u2026"),
         )
         conn.commit()
         job_id = cur.lastrowid
@@ -21484,8 +21638,11 @@ def _omega_start_ssh_job(vps_row, owner_id, repair, base_url):
                     _omega_job_update(job_id, status="running", progress=int(progress),
                                       message=str(message)[:300])
 
-                access = _provision_ssh_access(vps_row["id"], repair=bool(repair),
-                                               report=report)
+                if reconnect:
+                    access = _omega_pinggy_reconnect(vps_row["id"], report=report)
+                else:
+                    access = _provision_ssh_access(vps_row["id"], repair=bool(repair),
+                                                   report=report)
                 result = {
                     "ssh_host": access.get("host", ""),
                     "ssh_port": str(access.get("port", "")),
@@ -21503,7 +21660,8 @@ def _omega_start_ssh_job(vps_row, owner_id, repair, base_url):
                 if "sshx.io" in stored:
                     result["sshx_link"] = stored.strip()
                 _omega_job_update(job_id, status="done", progress=100,
-                                  message="SSH is ready for Termius",
+                                  message=("Tunnel reconnected \u2014 new SSH address ready" if reconnect
+                                           else "SSH is ready for Termius"),
                                   vps_id=vps_row["id"], result=json.dumps(result))
                 add_log("info", "SSH access ready for VPS %s: %s"
                         % (vps_row["id"], result["ssh_command"]), "vps")
@@ -21516,7 +21674,7 @@ def _omega_start_ssh_job(vps_row, owner_id, repair, base_url):
     return job_id
 
 
-def _omega_ssh_job_response(vps_id):
+def _omega_ssh_job_response(vps_id, reconnect=False):
     vps, _node = get_node_for_vps(int(vps_id))
     if not vps:
         return jsonify({"error": "VPS not found"}), 404
@@ -21535,8 +21693,12 @@ def _omega_ssh_job_response(vps_id):
     running = str(vps["status"] or "").strip().lower()
     if running in ("suspended", "deleted", "expired"):
         return jsonify({"error": "Start the VPS before preparing SSH."}), 400
+    if reconnect and not _omega_vps_pinggy_on(vps):
+        return jsonify({"error": "The Pinggy tunnel is turned off for this VPS. Turn it on first."}), 400
     base_url = ((_omega_settings_dict().get("panel_public_url") or request.url_root).rstrip("/"))
-    job_id = _omega_start_ssh_job(vps, session["user_id"], True, base_url)
+    # "Reset SSH password" repairs sshd/password but keeps the running tunnel, so the
+    # address that was already copied stays valid. Only "Reconnect tunnel" asks for a new one.
+    job_id = _omega_start_ssh_job(vps, session["user_id"], True, base_url, reconnect=reconnect)
     return jsonify({"ok": True, "job_id": job_id})
 
 
@@ -21550,6 +21712,72 @@ def omega_vps_ssh_job(vps_id):
 @admin_required
 def omega_admin_vps_ssh_job(vps_id):
     return _omega_ssh_job_response(vps_id)
+
+
+def _omega_pinggy_reconnect_view(vps_id, admin_route=False):
+    resp = _omega_ssh_job_response(vps_id, reconnect=True)
+    if _omega_wants_async_create():
+        return resp
+    # Plain form post (JavaScript off): start the job and come back to the page.
+    flash("Reconnecting the Pinggy tunnel. Reload this page in a minute to see the new address.", "info")
+    return redirect(url_for("admin_vps_detail" if admin_route else "vps_detail", vps_id=int(vps_id)))
+
+
+@app.route("/vps/<int:vps_id>/pinggy-reconnect", methods=["POST"])
+@login_required
+def omega_vps_pinggy_reconnect(vps_id):
+    return _omega_pinggy_reconnect_view(vps_id)
+
+
+@app.route("/admin/vps/<int:vps_id>/pinggy-reconnect", methods=["POST"])
+@admin_required
+def omega_admin_vps_pinggy_reconnect(vps_id):
+    return _omega_pinggy_reconnect_view(vps_id, admin_route=True)
+
+
+def _omega_pinggy_toggle(vps_id, admin_route=False):
+    """Turn the Pinggy tunnel of a VPS on or off (Yes / No)."""
+    vps, node = get_node_for_vps(int(vps_id))
+    back = url_for("admin_vps_detail" if admin_route else "vps_detail", vps_id=int(vps_id))
+    if not vps:
+        flash("VPS not found", "error")
+        return redirect(url_for("admin_panel" if admin_route else "dashboard"))
+    if not session.get("is_admin") and int(vps["user_id"]) != int(session["user_id"]):
+        flash("Not allowed", "error")
+        return redirect(url_for("dashboard"))
+    enable = _omega_truthy(request.form.get("enabled"), True)
+    conn = get_db()
+    try:
+        conn.execute("UPDATE vps SET pinggy_enabled=? WHERE id=?", (1 if enable else 0, int(vps_id)))
+        if not enable and _omega_is_pinggy_host(vps["ssh_host"]):
+            # Forget the public address; "Prepare SSH access" will give the direct node IP.
+            conn.execute("UPDATE vps SET ssh_host='', ssh_port='' WHERE id=?", (int(vps_id),))
+            if "sshx.io" not in str(vps["ssh_command"] or ""):
+                conn.execute("UPDATE vps SET ssh_command='' WHERE id=?", (int(vps_id),))
+        conn.commit()
+    finally:
+        conn.close()
+    if not enable:
+        try:
+            _omega_pinggy_stop(node, vps["container_id"], local_port=vps["ssh_local_port"] or None)
+        except Exception:
+            app.logger.debug("Could not stop the Pinggy tunnel for %s", vps["container_id"], exc_info=True)
+    add_log("info", "%s: Pinggy tunnel turned %s" % (vps["container_id"], "on" if enable else "off"), "vps")
+    flash("Pinggy tunnel turned on. Press Reconnect tunnel to get the address." if enable
+          else "Pinggy tunnel turned off.", "success")
+    return redirect(back)
+
+
+@app.route("/vps/<int:vps_id>/pinggy-toggle", methods=["POST"])
+@login_required
+def omega_vps_pinggy_toggle(vps_id):
+    return _omega_pinggy_toggle(vps_id)
+
+
+@app.route("/admin/vps/<int:vps_id>/pinggy-toggle", methods=["POST"])
+@admin_required
+def omega_admin_vps_pinggy_toggle(vps_id):
+    return _omega_pinggy_toggle(vps_id, admin_route=True)
 
 
 try:
@@ -21667,7 +21895,7 @@ _OMEGA_CREATE_UI = r"""
     <div class="ocp-meta"><span class="ocp-pct">0%</span><span class="ocp-time">0s</span></div>
     <div class="ocp-log"></div>
     <div class="ocp-creds"></div>
-    <p class="ocp-note">Naya VPS (khaas kar Non-KVM) boot hone me 2&ndash;5 minute leta hai, SSH uske baad hi connect hoga. Phir bhi na chale to VPS page par <strong>Reset SSH password</strong> dabayein.</p>
+    <p class="ocp-note">A new VPS (especially Non-KVM) needs 2&ndash;5 minutes to boot, and SSH only connects after that. If it still fails, press <strong>Reset SSH password</strong> on the VPS page.</p>
     <div class="ocp-err"></div>
     <div class="ocp-actions"><button type="button" class="primary" data-act="retry">Try again</button><button type="button" data-act="close">Close</button></div>
   </div>

@@ -326,3 +326,12 @@ See `VERIFY.md` for the build checks. Host-level KVM, Incus daemon, storage quot
   calls. Before, that route did not exist, so every node stayed "pending".
 - **Creating a VPS**: a failed SSH/password step no longer deletes the freshly built VPS; press
   *Prepare SSH access* on its page. The create dialog is a full-screen animated scene.
+
+## Changes in this build
+
+- Whole panel text is English.
+- Deploy form has **Pinggy tunnel access: Yes / No**. With Yes, the VPS page shows **Reconnect tunnel (new SSH address)**.
+- Copying an SSH command no longer starts any SSH/SSHX action; "Reset SSH password" keeps the current tunnel address.
+- SSH / SSHX / start / stop overlays are full-screen and large (mobile friendly).
+- Fixed: VPS schedules never ran (undefined variable), process kill always failed, pid input is now validated.
+- `.secret_key` is no longer shipped; a new one is generated on first start.

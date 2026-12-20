@@ -93,7 +93,7 @@
   if (window.__omegaActionAnim) return;
   window.__omegaActionAnim = true;
   const ACTIONS = [
-    {re: /regen-ssh|fix-ssh|sshx|ssh/i, title: 'Creating SSHX access\u2026',
+    {urlOnly: true, re: /regen-ssh|fix-ssh|sshx-job|\/sshx(\/|$|\?)/i, title: 'Creating SSHX access\u2026',
      steps: ['Installing sshx inside the VPS\u2026',
              'Starting the sshx agent\u2026',
              'Waiting for the sshx.io share link\u2026',
@@ -114,11 +114,22 @@
     {re: /stop|shutdown/i, title: 'Stopping the VPS\u2026',
      steps: ['Sending the shutdown signal\u2026', 'Shutting the processes down\u2026']}
   ];
-  function match(url){
+  function match(url, fromText){
     url = (url || '').toLowerCase();
     if (!url) return null;
-    for (const a of ACTIONS) { if (a.re.test(url)) return a; }
+    for (const a of ACTIONS) {
+      // Button labels such as "Copy SSH command" must never start an action.
+      if (fromText && a.urlOnly) continue;
+      if (a.re.test(url)) return a;
+    }
     return null;
+  }
+  function isCopyControl(el){
+    if (!el || !el.getAttribute) return false;
+    const onclick = (el.getAttribute('onclick') || '').toLowerCase();
+    const label = (el.textContent || '').trim().toLowerCase();
+    return /^copy|copied/.test(label) || onclick.indexOf('copy') >= 0 ||
+           el.hasAttribute('data-copy') || /(^|\s)(copy|btn-copy)(\s|$)/.test(el.className || '');
   }
   function show(a){
     let el = document.getElementById('omega-action-overlay');
@@ -227,9 +238,17 @@
   document.addEventListener('click', function(ev){
     const btn = ev.target && ev.target.closest ? ev.target.closest('button, a') : null;
     if (!btn) return;
-    const a = match((btn.getAttribute('formaction') || '') + ' ' + (btn.getAttribute('href') || '') + ' ' + (btn.textContent || ''));
+    // Copying an SSH command / SSHX link is a purely local action: no overlay,
+    // and certainly no new SSH session.
+    if (isCopyControl(btn)) return;
+    const href = btn.getAttribute('href') || '';
+    if (btn.tagName === 'A' && (btn.getAttribute('target') === '_blank' || /^(https?:)?\/\//i.test(href) || href.charAt(0) === '#')) return;
+    const a = match((btn.getAttribute('formaction') || '') + ' ' + href, false) ||
+              match((btn.textContent || '').trim().slice(0, 24), true);
     if (!a) return;
     if (btn.closest('form')) return;  // submit handler covers it
+    // Only plain navigations or buttons that really run an action need this.
+    if (btn.tagName === 'BUTTON' && !btn.getAttribute('onclick') && !btn.getAttribute('formaction')) return;
     show(a); setTimeout(hide, 4000);
   }, true);
 })();

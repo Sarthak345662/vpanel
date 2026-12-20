@@ -193,6 +193,39 @@ GLOBAL_CSS = """
 #omega-mini-spin{position:fixed;top:16px;right:16px;z-index:9997;width:26px;height:26px;border-radius:50%;border:2px solid rgba(255,255,255,.14);border-top-color:#22d3ee;opacity:0;pointer-events:none}
 #omega-mini-spin.show{opacity:1;animation:oao-spin .8s linear infinite}
 @media (prefers-reduced-motion: reduce){.omega-action-overlay .oao-spin::before,.omega-action-overlay .oao-spin::after,#omega-mini-spin.show{animation-duration:3s}.omega-action-overlay .oao-spin::after{animation:none;transform:none}.omega-action-overlay .oao-bar i{animation:none}}
+/* ===== Full-screen, large animation for SSH / SSHX / start / stop overlays ===== */
+html .omega-action-overlay,html .vizion-overlay{position:fixed;inset:0;z-index:99990;display:flex;align-items:stretch;justify-content:stretch;padding:0;background:#05030d;-webkit-backdrop-filter:none;backdrop-filter:none;overflow:hidden;opacity:0;pointer-events:none;transition:opacity .3s ease}
+html .omega-action-overlay.show,html .vizion-overlay.show{opacity:1;pointer-events:auto}
+html .omega-action-overlay::before,html .vizion-overlay::before{content:"";position:absolute;inset:-10%;z-index:0;pointer-events:none;background:radial-gradient(42vmax 42vmax at 14% 18%,rgba(124,58,237,.6),transparent 62%),radial-gradient(48vmax 48vmax at 88% 86%,rgba(14,165,233,.5),transparent 62%),radial-gradient(30vmax 30vmax at 55% 48%,rgba(219,39,119,.3),transparent 62%);animation:fso-drift 14s ease-in-out infinite alternate}
+html .omega-action-overlay::after,html .vizion-overlay::after{content:"";position:absolute;left:-50%;right:-50%;bottom:-14%;height:62%;z-index:0;pointer-events:none;background-image:linear-gradient(rgba(168,85,247,.24) 1px,transparent 1px),linear-gradient(90deg,rgba(34,211,238,.2) 1px,transparent 1px);background-size:56px 56px;transform:perspective(520px) rotateX(64deg);transform-origin:50% 100%;animation:fso-grid 4.5s linear infinite;-webkit-mask-image:linear-gradient(transparent,#000 55%);mask-image:linear-gradient(transparent,#000 55%)}
+@keyframes fso-drift{0%{transform:translate(0,0) scale(1)}100%{transform:translate(4vmax,-3vmax) scale(1.12)}}
+@keyframes fso-grid{to{background-position:0 56px}}
+@keyframes fso-pulse{0%,100%{transform:scale(.92);opacity:.8}50%{transform:scale(1.06);opacity:1}}
+html .omega-action-overlay .oao-card,html .vizion-overlay .vizion-overlay-card{position:relative;z-index:1;width:100%;max-width:none;height:100%;max-height:none;min-width:0;margin:0;border:0;border-radius:0;background:transparent;box-shadow:none;transform:none;transition:none;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding:5vh 5vw;text-align:center;color:#f5f2ff}
+html .omega-action-overlay .oao-card>:first-child,html .vizion-overlay .vizion-overlay-card>:first-child{margin-top:auto}
+html .omega-action-overlay .oao-card>:last-child,html .vizion-overlay .vizion-overlay-card>:last-child{margin-bottom:auto}
+html .omega-action-overlay .oao-spin,html .vizion-overlay .vizion-overlay-spin{width:clamp(130px,24vmin,230px);height:clamp(130px,24vmin,230px);margin:0 auto clamp(22px,5vh,48px);position:relative;flex:none;border:0;animation:none;background:none}
+html .omega-action-overlay .oao-spin::before,html .vizion-overlay .vizion-overlay-spin::before{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 0deg,#22d3ee,#a855f7,#f472b6,#22d3ee);-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 12px),#000 calc(100% - 11px));mask:radial-gradient(farthest-side,transparent calc(100% - 12px),#000 calc(100% - 11px));animation:oao-spin 1.1s linear infinite;filter:drop-shadow(0 0 22px rgba(168,85,247,.65));border:0;box-shadow:none}
+html .omega-action-overlay .oao-spin::after,html .vizion-overlay .vizion-overlay-spin::after{content:"";position:absolute;inset:26%;border-radius:50%;background:radial-gradient(circle,#67e8f9,#a855f7 70%,transparent 72%);box-shadow:0 0 40px rgba(34,211,238,.8);animation:fso-pulse 1.4s ease-in-out infinite;border:0}
+html .vizion-overlay.done .vizion-overlay-spin::before{animation:none;background:conic-gradient(#34d399,#22d3ee,#34d399);filter:drop-shadow(0 0 22px rgba(52,211,153,.6))}
+html .vizion-overlay.done .vizion-overlay-spin::after{content:"\\2713";inset:0;display:flex;align-items:center;justify-content:center;background:none;box-shadow:none;animation:none;color:#34d399;font-size:clamp(56px,11vmin,110px);font-weight:700}
+html .vizion-overlay.error .vizion-overlay-spin::before{animation:none;background:conic-gradient(#fb7185,#f43f5e,#fb7185);filter:drop-shadow(0 0 22px rgba(244,63,94,.6))}
+html .vizion-overlay.error .vizion-overlay-spin::after{content:"\\2715";inset:0;display:flex;align-items:center;justify-content:center;background:none;box-shadow:none;animation:none;color:#fb7185;font-size:clamp(56px,11vmin,110px);font-weight:700}
+html .omega-action-overlay h4,html .vizion-overlay .vizion-overlay-card h4{margin:0 0 12px;font-size:clamp(26px,5.2vw,54px);line-height:1.15;font-weight:800;letter-spacing:-.8px;background:linear-gradient(90deg,#67e8f9,#c084fc,#f9a8d4);-webkit-background-clip:text;background-clip:text;color:transparent}
+html .omega-action-overlay p,html .vizion-overlay .vizion-overlay-step{margin:0 0 clamp(18px,4vh,34px);max-width:min(820px,92vw);font-size:clamp(14px,2vw,21px);line-height:1.55;color:#cfc3ea;min-height:0;overflow-wrap:anywhere}
+html .omega-action-overlay .oao-bar,html .vizion-overlay .vizion-overlay-bar{width:min(760px,92vw);height:12px;margin:0 0 18px;border-radius:99px;background:rgba(255,255,255,.09);overflow:hidden;flex:none}
+html .omega-action-overlay .oao-dots{margin-top:6px}
+html .omega-action-overlay .oao-dots i{width:12px;height:12px}
+html .vizion-overlay .vizion-ssh-creds{width:min(760px,92vw);gap:10px;margin:6px 0 16px;padding:16px;border-radius:18px;background:rgba(255,255,255,.05);border:1px solid rgba(168,85,247,.3)}
+html .vizion-overlay .vizion-cred{flex-wrap:wrap;gap:8px 10px;font-size:clamp(13px,1.7vw,17px)}
+html .vizion-overlay .vizion-cred>span{min-width:86px;color:#b3a3c9}
+html .vizion-overlay .vizion-cred code{font-size:clamp(13px,1.7vw,17px);padding:8px 12px;min-width:min(100%,180px)}
+html .vizion-overlay .vizion-cred>button{padding:8px 14px;font-size:14px}
+html .vizion-overlay .vizion-overlay-msg,html .omega-action-overlay .oao-msg{width:min(760px,92vw);max-width:100%;font-size:14px}
+html .vizion-overlay .vizion-overlay-close,html .omega-action-overlay .oao-close{width:min(360px,90vw)!important;padding:14px!important;font-size:16px!important;border-radius:14px!important;margin-top:14px!important}
+@media (max-width:600px){html .omega-action-overlay .oao-card,html .vizion-overlay .vizion-overlay-card{padding:4vh 4vw}html .vizion-overlay .vizion-cred{flex-direction:column;align-items:stretch}html .vizion-overlay .vizion-cred>span{min-width:0}html .vizion-overlay .vizion-cred>button{width:100%}}
+@media (prefers-reduced-motion:reduce){html .omega-action-overlay::before,html .vizion-overlay::before,html .omega-action-overlay::after,html .vizion-overlay::after{animation:none}}
+
 """
 
 
